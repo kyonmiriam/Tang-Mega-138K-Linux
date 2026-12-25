@@ -1,0 +1,94 @@
+From dd5795689d66739249db2d4a09f98b083435a0a3 Mon Sep 17 00:00:00 2001
+From: AE350 maintainers <ae350@localhost>
+Date: Sun, 1 Nov 2026 22:02:57 +0900
+Subject: [PATCH 03/12] cmd: restore bounded mtest range and scheduling guard
+
+Apply the archived C1 guard to mem.c: safe DDR window, relocaddr/stack floor, ctrlc polling, bounded progress.
+---
+ cmd/mem.c | 35 +++++++++++++++++++++++++++++------
+ 1 file changed, 29 insertions(+), 6 deletions(-)
+
+diff --git a/cmd/mem.c b/cmd/mem.c
+index 68eb6989..011c2449 100644
+--- a/cmd/mem.c
++++ b/cmd/mem.c
+@@ -29,6 +29,8 @@
+ #include <vsprintf.h>
+ #include <watchdog.h>
+ #include <asm/io.h>
++#include <asm/global_data.h>
++#include "mtest_fix.h"
+ #include <linux/bitops.h>
+ #include <linux/compiler.h>
+ #include <linux/ctype.h>
+@@ -41,6 +43,8 @@
+ #define HELP_Q ""
+ #endif
+ 
++DECLARE_GLOBAL_DATA_PTR;
++
+ static int mod_mem(struct cmd_tbl *, int, int, int, char * const []);
+ 
+ /* Display values from last command.
+@@ -1034,7 +1038,15 @@ static ulong mem_test_quick(vu_long *buf, ulong start_addr, ulong end_addr,
+ 		plen, pattern, "");
+ 
+ 	for (addr = buf, val = pattern; addr < end; addr++) {
+-		schedule();
++		ulong word = addr - buf;
++
++		if (mtest_should_schedule(word)) {
++			schedule();
++			if (ctrlc())
++				return -1UL;
++		}
++		if (mtest_should_progress(word))
++			printf(".");
+ 		*addr = val;
+ 		val += incr;
+ 	}
+@@ -1042,7 +1054,15 @@ static ulong mem_test_quick(vu_long *buf, ulong start_addr, ulong end_addr,
+ 	puts("Reading...");
+ 
+ 	for (addr = buf, val = pattern; addr < end; addr++) {
+-		schedule();
++		ulong word = addr - buf;
++
++		if (mtest_should_schedule(word)) {
++			schedule();
++			if (ctrlc())
++				return -1UL;
++		}
++		if (mtest_should_progress(word))
++			printf(".");
+ 		readback = *addr;
+ 		if (readback != val) {
+ 			ulong offset = addr - buf;
+@@ -1068,7 +1088,7 @@ static ulong mem_test_quick(vu_long *buf, ulong start_addr, ulong end_addr,
+ static int do_mem_mtest(struct cmd_tbl *cmdtp, int flag, int argc,
+ 			char *const argv[])
+ {
+-	ulong start, end;
++	ulong start, end, stack_floor;
+ 	vu_long scratch_space;
+ 	vu_long *buf, *dummy = &scratch_space;
+ 	ulong iteration_limit = 0;
+@@ -1096,9 +1116,12 @@ static int do_mem_mtest(struct cmd_tbl *cmdtp, int flag, int argc,
+ 		if (strict_strtoul(argv[4], 16, &iteration_limit) < 0)
+ 			return CMD_RET_USAGE;
+ 
+-	if (end < start) {
+-		printf("Refusing to do empty test\n");
+-		return -1;
++	stack_floor = (gd && gd->start_addr_sp > CONFIG_STACK_SIZE) ?
++		      gd->start_addr_sp - CONFIG_STACK_SIZE : 0;
++	if (!mtest_range_ok(start, end, gd ? gd->relocaddr : 0, stack_floor)) {
++		printf("Refusing mtest range %08lx..%08lx (allowed %08lx..%08lx)\n",
++		       start, end, MTEST_SAFE_START, MTEST_SAFE_END);
++		return CMD_RET_USAGE;
+ 	}
+ 
+ 	printf("Testing %08lx ... %08lx:\n", start, end);
+-- 
+2.56.1
+

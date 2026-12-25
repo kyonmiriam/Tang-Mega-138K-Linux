@@ -1,0 +1,16 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Author: Rosemary_HSN
+case "$1" in
+start)
+	mkdir -p /run
+	: > /run/utmp
+	chown root:utmp /run/utmp 2>/dev/null || true
+	chmod 0664 /run/utmp
+	: > /var/log/wtmp
+	chown root:utmp /var/log/wtmp 2>/dev/null || true
+	chmod 0664 /var/log/wtmp
+	;;
+stop) ;;
+*) echo "Usage: $0 {start|stop}" >&2; exit 1 ;;
+esac

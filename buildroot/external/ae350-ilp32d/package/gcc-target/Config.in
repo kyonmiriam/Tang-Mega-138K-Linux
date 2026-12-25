@@ -1,0 +1,31 @@
+# Author: Rosemary_HSN
+config BR2_PACKAGE_GCC_TARGET
+	bool "gcc (on target, C and C++)"
+	depends on BR2_TOOLCHAIN_BUILDROOT
+	depends on BR2_TOOLCHAIN_USES_MUSL
+	depends on BR2_TOOLCHAIN_BUILDROOT_CXX
+	depends on BR2_USE_WCHAR
+	depends on BR2_USE_MMU
+	select BR2_PACKAGE_BINUTILS
+	select BR2_PACKAGE_BINUTILS_TARGET
+	select BR2_PACKAGE_GMP
+	select BR2_PACKAGE_MPFR
+	select BR2_PACKAGE_MPC
+	help
+	  Build a C/C++ compiler that runs on the target, plus the target
+	  binutils (as, ld, ar, ...), headers and development libraries.
+
+	  Buildroot 2025.02.9 removed the historical on-target gcc
+	  package; this external package implements a cross-native build
+	  of GCC 13.4.0 for the ilp32d musl AE350 rootfs.  The cross
+	  toolchain must provide C++ (BR2_TOOLCHAIN_BUILDROOT_CXX) because
+	  GCC itself is written in C++.
+
+	  The compiler proper is built for the target; libgcc, crt
+	  objects and libatomic are installed from the same pinned GCC
+	  build (with the AE350 libatomic patches applied), and the
+	  target libc is the patched musl already in the rootfs.
+
+comment "gcc (on target) needs a Buildroot musl toolchain with C++"
+	depends on !BR2_TOOLCHAIN_BUILDROOT || !BR2_TOOLCHAIN_USES_MUSL || \
+		!BR2_TOOLCHAIN_BUILDROOT_CXX || !BR2_USE_WCHAR || !BR2_USE_MMU

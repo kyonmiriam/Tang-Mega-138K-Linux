@@ -1,0 +1,23 @@
+{
+  "$schema": "https://github.com/fastfetch-cli/fastfetch/raw/dev/doc/json_schema.json",
+  "logo": { "type": "none" },
+  "display": { "separator": ": " },
+  "modules": [
+    "title",
+    "separator",
+    "os",
+    { "type": "host", "format": "Gowin RISC-V AE350 SOC Platform" },
+    { "type": "kernel", "format": "{release}" },
+    "uptime",
+    "shell",
+    "terminal",
+    { "type": "cpu", "format": "AndesCore(TM) A25 (1) @ 800 MHz" },
+    {
+      "type": "command",
+      "key": "Memory",
+      "shell": "/bin/sh",
+      "param": "-c",
+      "text": "awk '/^MemTotal:/{t=$2}/^MemFree:/{f=$2}/^Buffers:/{b=$2}/^Cached:/{c=$2}/^SReclaimable:/{r=$2}/^Shmem:/{s=$2}END{u=int((t+s-f-b-c-r)/1024); printf \"%dMiB / %dMiB\\n\",u,int(t/1024)}' /proc/meminfo"
+    }
+  ]
+}

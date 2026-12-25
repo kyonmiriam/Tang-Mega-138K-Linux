@@ -1,0 +1,8 @@
+# Author: Rosemary_HSN
+config BR2_PACKAGE_AE350_SYNC
+	bool
+	help
+	  Primed LR/SC __sync/__atomic compatibility shim for AE350.
+
+	  This package is selected by packages that need 4-byte atomics on
+	  the no-A AE350 userland.  It is not a software-CAS implementation.

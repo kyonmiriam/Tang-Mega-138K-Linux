@@ -1,0 +1,31 @@
+From f770645c8271c6e2802fd39e87986a9ab3b2bd29 Mon Sep 17 00:00:00 2001
+From: AE350 maintainers <ae350@localhost>
+Date: Mon, 2 Nov 2026 18:30:21 +0900
+Subject: [PATCH 09/12] ae350: match U-Boot LiteEth control DTB to P2.1 8RX/2TX
+ fabric
+
+---
+ arch/riscv/dts/ae350_32.dts | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/arch/riscv/dts/ae350_32.dts b/arch/riscv/dts/ae350_32.dts
+index 7e4cfa06..cc039066 100644
+--- a/arch/riscv/dts/ae350_32.dts
++++ b/arch/riscv/dts/ae350_32.dts
+@@ -135,11 +135,11 @@
+ 		compatible = "litex,liteeth";
+ 		reg = <0xe8000000 0x800>,	/* mac    : LiteEth CSR        */
+ 		      <0xe8000800 0x800>,	/* mdio   : PHY CRG + MDIO CSR */
+-		      <0xe8001000 0x2000>;	/* buffer : 2 RX + 2 TX slots  */
++		      <0xe8001000 0x5000>;	/* buffer : 8 RX + 2 TX slots  */
+ 		reg-names = "mac", "mdio", "buffer";
+ 		interrupt-parent = <&plic0>;
+ 		interrupts = <4 4>;	/* PLIC IRQ_GP0_SOURCE=4, level-high */
+-		litex,rx-slots = <2>;
++		litex,rx-slots = <8>;
+ 		litex,tx-slots = <2>;
+ 		litex,slot-size = <0x800>;
+ 		local-mac-address = [ 02 00 00 00 00 01 ];
+-- 
+2.56.1
+

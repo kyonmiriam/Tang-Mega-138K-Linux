@@ -1,0 +1,29 @@
+From 20f6ea9fad2bd8b8094c7a13a4be219806cb466e Mon Sep 17 00:00:00 2001
+From: AE350 maintainers <ae350@localhost>
+Date: Sun, 22 Nov 2026 02:35:38 +0900
+Subject: [PATCH 12/12] mmc: litex: reset bus width cache on CMD0
+
+U-Boot resets the card to 1-bit idle before every forced reinit. Invalidate the driver ACMD6 cache at CMD0 so the next data command re-arms the card instead of failing CMD51 once before the retry.
+
+Signed-off-by: AE350 maintainers <ae350@localhost>
+---
+ drivers/mmc/litex_mmc.c | 3 ---
+ 1 file changed, 3 deletions(-)
+
+diff --git a/drivers/mmc/litex_mmc.c b/drivers/mmc/litex_mmc.c
+index e4a17957..d47a6b39 100644
+--- a/drivers/mmc/litex_mmc.c
++++ b/drivers/mmc/litex_mmc.c
+@@ -897,9 +897,6 @@ static int litex_mmc_set_ios(struct udevice *dev)
+ 	struct litex_mmc_priv *priv = dev_get_priv(dev);
+ 	struct mmc *mmc = &plat->mmc;
+ 
+-	if (mmc->bus_width == 1)
+-		litex_mmc_reset_bus_width(priv);
+-
+ 	/*
+ 	 * LiteSDCard only supports 4-bit bus width; ignore mmc->bus_width and
+ 	 * only track the clock, as the Linux driver does.
+-- 
+2.56.1
+

@@ -1,0 +1,21 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Author: Rosemary_HSN
+case "$1" in
+start|restart|reload)
+	if [ -x /usr/sbin/ae350-fan-apply ]; then
+		/usr/sbin/ae350-fan-apply
+		exit $?
+	fi
+	echo "S20ae350-fan: ERROR: /usr/sbin/ae350-fan-apply missing or not executable" >&2
+	exit 1
+	;;
+stop)
+	echo "S20ae350-fan: stop is a no-op; leaving current ADT7475 fan settings unchanged"
+	;;
+*)
+	echo "Usage: $0 {start|stop|restart|reload}" >&2
+	exit 1
+	;;
+esac
+exit 0

@@ -1,0 +1,19 @@
+--- a/src/zreadline.c
++++ b/src/zreadline.c
+@@ -71,7 +71,15 @@
+ 		if (Verbose > 5)
+ 			vstringf("Calling read: alarm=%d  Readnum=%d ",
+ 			  n, readline_readnum);
+-		signal(SIGALRM, zreadline_alarm_handler); 
++		{
++			struct sigaction sa;
++
++			memset(&sa, 0, sizeof(sa));
++			sa.sa_handler = zreadline_alarm_handler;
++			sigemptyset(&sa.sa_mask);
++			sa.sa_flags = 0;
++			sigaction(SIGALRM, &sa, NULL);
++		}
+ 		alarm(n);
+ 	}
+ 	else if (Verbose > 5)

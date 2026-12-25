@@ -1,0 +1,9 @@
+# Author: Rosemary_HSN
+config BR2_PACKAGE_FASTFETCH
+	bool "fastfetch"
+	depends on BR2_USE_MMU
+	depends on BR2_USE_WCHAR
+	depends on BR2_TOOLCHAIN_GCC_AT_LEAST_13
+	help
+	  Fast neofetch-like system information tool, static target build.
+	  Upstream 2.70.0 requires C23 and GCC >= 13.

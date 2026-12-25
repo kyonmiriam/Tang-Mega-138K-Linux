@@ -1,0 +1,106 @@
+From: AE350 R16 offline lane <noreply@localhost>
+Subject: [PATCH] libatomic: force software lock path on AE350 RV32
+
+The Gowin AE350 A25 must not execute hardware LR/SC or AMO for
+userland atomic emulation.  On RV32, disable libatomic per-size
+atomic builtins so load/store/exchange/compare-exchange/fetch
+operations fall back to the POSIX lock implementation.  The lock is a
+musl pthread mutex whose a_cas is itself the single-hart software CAS;
+no userland hardware atomic instruction remains in libatomic.
+
+This is valid only for the single-hart AE350 profile.
+
+--- /dev/null
++++ b/libatomic/config/riscv/host-config.h
+@@ -0,0 +1,91 @@
++/* Gowin AE350 single-hart software-atomic libatomic configuration.
++   Copyright (C) 2026 AE350 R16 offline lane.
++
++   This file is part of GCC.
++
++   GCC is free software; you can redistribute it and/or modify it under
++   the terms of the GNU General Public License as published by the Free
++   Software Foundation; either version 3, or (at your option) any later
++   version.
++
++   GCC is distributed in the hope that it will be useful, but WITHOUT ANY
++   WARRANTY; without even the implied warranty of MERCHANTABILITY or
++   FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
++   for more details.
++
++   Under Section 7 of GPL version 3, you are granted additional
++   permissions described in the GCC Runtime Library Exception, version
++   3.1, as published by the Free Software Foundation.
++
++   You should have received a copy of the GNU General Public License and
++   a copy of the GCC Runtime Library Exception along with this program;
++   see the files COPYING3 and COPYING.RUNTIME respectively.  If not, see
++   <http://www.gnu.org/licenses/>.  */
++
++#if defined(__riscv) && __riscv_xlen == 32
++/* Force the generic POSIX-lock fallback for every size.  The MAYBE_*
++   aliases in auto-config.h are used as C expressions, so the values
++   must stay defined (as 0), not #undef'ed.  */
++#undef HAVE_ATOMIC_CAS_1
++#define HAVE_ATOMIC_CAS_1 0
++#undef HAVE_ATOMIC_CAS_2
++#define HAVE_ATOMIC_CAS_2 0
++#undef HAVE_ATOMIC_CAS_4
++#define HAVE_ATOMIC_CAS_4 0
++#undef HAVE_ATOMIC_CAS_8
++#define HAVE_ATOMIC_CAS_8 0
++#undef HAVE_ATOMIC_CAS_16
++#define HAVE_ATOMIC_CAS_16 0
++#undef HAVE_ATOMIC_EXCHANGE_1
++#define HAVE_ATOMIC_EXCHANGE_1 0
++#undef HAVE_ATOMIC_EXCHANGE_2
++#define HAVE_ATOMIC_EXCHANGE_2 0
++#undef HAVE_ATOMIC_EXCHANGE_4
++#define HAVE_ATOMIC_EXCHANGE_4 0
++#undef HAVE_ATOMIC_EXCHANGE_8
++#define HAVE_ATOMIC_EXCHANGE_8 0
++#undef HAVE_ATOMIC_EXCHANGE_16
++#define HAVE_ATOMIC_EXCHANGE_16 0
++#undef HAVE_ATOMIC_FETCH_ADD_1
++#define HAVE_ATOMIC_FETCH_ADD_1 0
++#undef HAVE_ATOMIC_FETCH_ADD_2
++#define HAVE_ATOMIC_FETCH_ADD_2 0
++#undef HAVE_ATOMIC_FETCH_ADD_4
++#define HAVE_ATOMIC_FETCH_ADD_4 0
++#undef HAVE_ATOMIC_FETCH_ADD_8
++#define HAVE_ATOMIC_FETCH_ADD_8 0
++#undef HAVE_ATOMIC_FETCH_ADD_16
++#define HAVE_ATOMIC_FETCH_ADD_16 0
++#undef HAVE_ATOMIC_FETCH_OP_1
++#define HAVE_ATOMIC_FETCH_OP_1 0
++#undef HAVE_ATOMIC_FETCH_OP_2
++#define HAVE_ATOMIC_FETCH_OP_2 0
++#undef HAVE_ATOMIC_FETCH_OP_4
++#define HAVE_ATOMIC_FETCH_OP_4 0
++#undef HAVE_ATOMIC_FETCH_OP_8
++#define HAVE_ATOMIC_FETCH_OP_8 0
++#undef HAVE_ATOMIC_FETCH_OP_16
++#define HAVE_ATOMIC_FETCH_OP_16 0
++#undef HAVE_ATOMIC_LDST_1
++#define HAVE_ATOMIC_LDST_1 0
++#undef HAVE_ATOMIC_LDST_2
++#define HAVE_ATOMIC_LDST_2 0
++#undef HAVE_ATOMIC_LDST_4
++#define HAVE_ATOMIC_LDST_4 0
++#undef HAVE_ATOMIC_LDST_8
++#define HAVE_ATOMIC_LDST_8 0
++#undef HAVE_ATOMIC_LDST_16
++#define HAVE_ATOMIC_LDST_16 0
++#undef HAVE_ATOMIC_TAS_1
++#define HAVE_ATOMIC_TAS_1 0
++#undef HAVE_ATOMIC_TAS_2
++#define HAVE_ATOMIC_TAS_2 0
++#undef HAVE_ATOMIC_TAS_4
++#define HAVE_ATOMIC_TAS_4 0
++#undef HAVE_ATOMIC_TAS_8
++#define HAVE_ATOMIC_TAS_8 0
++#undef HAVE_ATOMIC_TAS_16
++#define HAVE_ATOMIC_TAS_16 0
++#endif
++
++#include_next <host-config.h>

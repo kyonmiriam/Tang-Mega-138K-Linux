@@ -1,0 +1,15 @@
+[submodule "upstream/opensbi"]
+	path = upstream/opensbi
+	url = https://github.com/riscv-software-src/opensbi.git
+[submodule "upstream/buildroot"]
+	path = upstream/buildroot
+	url = https://github.com/buildroot/buildroot.git
+[submodule "upstream/u-boot"]
+	path = upstream/u-boot
+	url = https://github.com/u-boot/u-boot.git
+[submodule "upstream/linux"]
+	path = upstream/linux
+	url = https://github.com/gregkh/linux.git
+[submodule "upstream/linux-on-litex-vexriscv"]
+	path = upstream/linux-on-litex-vexriscv
+	url = https://github.com/litex-hub/linux-on-litex-vexriscv.git

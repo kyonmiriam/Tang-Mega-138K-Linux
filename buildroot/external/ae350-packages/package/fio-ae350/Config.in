@@ -1,0 +1,12 @@
+# Author: Rosemary_HSN
+config BR2_PACKAGE_FIO_AE350
+	bool "fio (AE350 primed LR/SC)"
+	depends on BR2_USE_MMU
+	depends on BR2_TOOLCHAIN_HAS_THREADS
+	depends on !BR2_STATIC_LIBS
+	select BR2_PACKAGE_AE350_SYNC
+	select BR2_PACKAGE_ZLIB
+	help
+	  fio 3.38 built with the AE350 primed LR/SC shim instead of
+	  libatomic software locks.  The stock Buildroot fio package is
+	  separate and remains disabled.

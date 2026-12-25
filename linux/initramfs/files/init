@@ -1,0 +1,68 @@
+#!/bin/bash
+PATH=/bin:/usr/bin
+export PATH
+echo "R9_DIAG_BEGIN"
+/bin/busybox mount -t proc proc /proc 2>/dev/null
+/bin/busybox mount -t sysfs sysfs /sys 2>/dev/null
+/bin/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null
+echo "R9_CMDLINE=$(cat /proc/cmdline)"
+echo "R9_DEV_BEGIN"
+/bin/busybox ls -l /dev/mmcblk* 2>&1
+echo "R9_DEV_END"
+n=0
+while [ ! -e /dev/mmcblk0 ] && [ "$n" -lt 20 ]; do
+    /bin/busybox sleep 1
+    n=$((n + 1))
+done
+echo "R9_WAIT=$n"
+echo "R9_SIZE=$(cat /sys/block/mmcblk0/size 2>&1)"
+echo "R9_STAT=$(cat /sys/block/mmcblk0/stat 2>&1)"
+echo "R9_PARTS_BEGIN"
+cat /proc/partitions
+echo "R9_PARTS_END"
+regs() {
+    for a in 0xF8000400 0xF8000404 0xF8000408 0xF800040C 0xF800011C 0xF8000120; do
+        echo "R9_REG $a $(/bin/busybox devmem $a 32 2>&1)"
+    done
+}
+regs
+echo 3 > /proc/sys/vm/drop_caches 2>/dev/null
+read_dd() {
+    name=$1
+    shift
+    /bin/busybox dd if=/dev/mmcblk0 of=/tmp/$name.bin "$@" 2>&1
+    echo "R9_${name}_RC=$?"
+}
+read_dd lba0_4k bs=4096 count=1 iflag=direct
+read_dd lba0_4k_b bs=4096 count=1 iflag=direct
+read_dd lba0_8k bs=4096 count=2 iflag=direct
+/bin/busybox dd if=/tmp/lba0_4k.bin of=/tmp/lba0_512.bin bs=512 count=1 2>/dev/null
+/bin/busybox dd if=/tmp/lba0_4k.bin of=/tmp/lba1.bin bs=512 skip=1 count=1 2>/dev/null
+/bin/busybox dd if=/tmp/lba0_4k.bin of=/tmp/lba2.bin bs=512 skip=2 count=1 2>/dev/null
+/bin/busybox dd if=/tmp/lba0_8k.bin of=/tmp/lba0_8k_head.bin bs=4096 count=1 2>/dev/null
+/bin/busybox cmp -s /tmp/lba0_4k.bin /tmp/lba0_4k_b.bin
+echo "R9_CMP_4K_REPEAT=$?"
+/bin/busybox cmp -s /tmp/lba0_4k.bin /tmp/lba0_8k_head.bin
+echo "R9_CMP_4K_8K_HEAD=$?"
+echo "R9_SHA_BEGIN"
+/bin/busybox sha256sum /tmp/lba0_4k.bin /tmp/lba0_4k_b.bin /tmp/lba0_512.bin /tmp/lba0_8k.bin /tmp/lba1.bin /tmp/lba2.bin 2>&1
+echo "R9_SHA_END"
+echo "R9_LBA0_512_BEGIN"
+/bin/busybox hexdump -C /tmp/lba0_512.bin
+echo "R9_LBA0_512_END"
+echo "R9_LBA0_4K_BEGIN"
+/bin/busybox hexdump -C /tmp/lba0_4k.bin
+echo "R9_LBA0_4K_END"
+echo "R9_LBA1_BEGIN"
+/bin/busybox hexdump -C /tmp/lba1.bin
+echo "R9_LBA1_END"
+echo "R9_LBA2_BEGIN"
+/bin/busybox hexdump -C /tmp/lba2.bin
+echo "R9_LBA2_END"
+echo "R9_STAT_AFTER=$(cat /sys/block/mmcblk0/stat 2>&1)"
+echo "R9_REG_AFTER_BEGIN"
+regs
+echo "R9_REG_AFTER_END"
+echo "R9_DIAG_END"
+/bin/busybox sleep 5
+/bin/busybox poweroff -f

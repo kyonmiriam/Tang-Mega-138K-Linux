@@ -1,0 +1,106 @@
+From 2d52a1cc9c9dccb85444ac66909e57aa9b3914cf Mon Sep 17 00:00:00 2001
+From: AE350 maintainers <ae350@localhost>
+Date: Mon, 2 Nov 2026 17:26:34 +0900
+Subject: [PATCH 06/12] efi_loader: prefer configured low PE allocation for
+ RISC-V EFI kernel
+
+---
+ lib/efi_loader/Kconfig            | 11 ++++++++
+ lib/efi_loader/efi_image_loader.c | 45 ++++++++++++++++++++++++++-----
+ 2 files changed, 50 insertions(+), 6 deletions(-)
+
+diff --git a/lib/efi_loader/Kconfig b/lib/efi_loader/Kconfig
+index 4cb13ae7..3d722f70 100644
+--- a/lib/efi_loader/Kconfig
++++ b/lib/efi_loader/Kconfig
+@@ -41,6 +41,17 @@ config EFI_LOADER
+ 
+ if EFI_LOADER
+ 
++config EFI_LOAD_PE_LOW_ADDR
++	hex "Preferred low address for PE image allocation"
++	default 0x0
++	help
++	  If non-zero, try to allocate the private PE image copy at this exact
++	  page-aligned address before falling back to the normal top-down LMB
++	  allocator.  This is for boards where the EFI stub's 4 MiB kernel
++	  alignment plus high fallback would clamp RV32 Linux memory.  The
++	  source buffer must not overlap the requested range; if allocation
++	  fails the normal allocator is used and a warning is printed.
++
+ config EFI_BINARY_EXEC
+ 	bool "Execute UEFI binary"
+ 	default y
+diff --git a/lib/efi_loader/efi_image_loader.c b/lib/efi_loader/efi_image_loader.c
+index f9a2d2df..e71dfb1e 100644
+--- a/lib/efi_loader/efi_image_loader.c
++++ b/lib/efi_loader/efi_image_loader.c
+@@ -880,6 +880,37 @@ static u32 section_size(IMAGE_SECTION_HEADER *sec)
+ 		return sec->SizeOfRawData;
+ }
+ 
++/**
++ * efi_alloc_pe_pages() - allocate the private PE copy, preferring low memory
++ *
++ * The RISC-V EFI stub requires a 4 MiB-aligned kernel base.  If U-Boot's
++ * normal top-down allocation returns a high address, the stub's fallback can
++ * clamp RV32 Linux to the memory above that address.  On boards configured
++ * with CONFIG_EFI_LOAD_PE_LOW_ADDR, try the exact low address first.  Never
++ * use it if the source buffer overlaps it.  A failed low attempt falls back
++ * to the normal allocator so an EFI app remains usable.
++ */
++static void *efi_alloc_pe_pages(u64 len, int memory_type, size_t align,
++				void *src, size_t src_size)
++{
++#if CONFIG_EFI_LOAD_PE_LOW_ADDR
++	u64 low = CONFIG_EFI_LOAD_PE_LOW_ADDR;
++	u64 end = low + len;
++	uint64_t addr = low;
++	efi_uintn_t pages = efi_size_in_pages(len);
++	bool overlaps = (uintptr_t)src < end && (uintptr_t)src + src_size > low;
++
++	if (!(low & EFI_PAGE_MASK) && end > low && (align <= EFI_PAGE_SIZE ||
++	    !(low & (align - 1))) && !overlaps &&
++	    efi_allocate_pages(EFI_ALLOCATE_ADDRESS, memory_type, pages,
++			       &addr) == EFI_SUCCESS)
++		return (void *)(uintptr_t)addr;
++	log_warning("EFI low PE allocation at 0x%llx unavailable; using normal allocator\n",
++		    (unsigned long long)low);
++#endif
++	return efi_alloc_aligned_pages(len, memory_type, align);
++}
++
+ /**
+  * efi_load_pe() - relocate EFI binary
+  *
+@@ -961,9 +992,10 @@ efi_status_t efi_load_pe(struct efi_loaded_image_obj *handle,
+ 		image_base = opt->ImageBase;
+ 		efi_set_code_and_data_type(loaded_image_info, opt->Subsystem);
+ 		handle->image_type = opt->Subsystem;
+-		efi_reloc = efi_alloc_aligned_pages(virt_size,
+-						    loaded_image_info->image_code_type,
+-						    opt->SectionAlignment);
++		efi_reloc = efi_alloc_pe_pages(virt_size,
++					       loaded_image_info->image_code_type,
++					       opt->SectionAlignment, efi,
++					       efi_size);
+ 		if (!efi_reloc) {
+ 			log_err("Out of memory\n");
+ 			ret = EFI_OUT_OF_RESOURCES;
+@@ -977,9 +1009,10 @@ efi_status_t efi_load_pe(struct efi_loaded_image_obj *handle,
+ 		image_base = opt->ImageBase;
+ 		efi_set_code_and_data_type(loaded_image_info, opt->Subsystem);
+ 		handle->image_type = opt->Subsystem;
+-		efi_reloc = efi_alloc_aligned_pages(virt_size,
+-						    loaded_image_info->image_code_type,
+-						    opt->SectionAlignment);
++		efi_reloc = efi_alloc_pe_pages(virt_size,
++					       loaded_image_info->image_code_type,
++					       opt->SectionAlignment, efi,
++					       efi_size);
+ 		if (!efi_reloc) {
+ 			log_err("Out of memory\n");
+ 			ret = EFI_OUT_OF_RESOURCES;
+-- 
+2.56.1
+

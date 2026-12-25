@@ -1,0 +1,37 @@
+#!/bin/sh
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+
+fail() {
+    echo "P2LINUX_FAIL=$1"
+    /bin/busybox poweroff -f
+    while :; do /bin/busybox sleep 1; done
+}
+
+echo P2LINUX_BEGIN
+/bin/busybox mkdir -p /mnt /proc /sys /dev
+/bin/busybox mount -t proc proc /proc 2>/dev/null
+/bin/busybox mount -t sysfs sysfs /sys 2>/dev/null
+/bin/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null
+echo "P2LINUX_CMDLINE=$(/bin/busybox cat /proc/cmdline)"
+
+n=0
+while [ ! -b /dev/mmcblk0p2 ] && [ "$n" -lt 30 ]; do
+    /bin/busybox sleep 1
+    n=$((n + 1))
+done
+echo "P2LINUX_WAIT=$n"
+[ -b /dev/mmcblk0p2 ] || fail no_p2
+
+/bin/busybox mount -t ext4 -o rw,noatime /dev/mmcblk0p2 /mnt
+rc=$?
+echo "P2LINUX_MOUNT_RC=$rc"
+[ "$rc" -eq 0 ] || fail mount
+echo P2LINUX_RW=1
+
+/bin/busybox mount --move /dev /mnt/dev || fail dev_move
+/bin/busybox mount --move /proc /mnt/proc || fail proc_move
+/bin/busybox mount --move /sys /mnt/sys || fail sys_move
+[ -x /mnt/sbin/init ] || [ -L /mnt/sbin/init ] || fail no_init
+echo P2LINUX_SWITCHING=1
+exec /bin/busybox switch_root /mnt /sbin/init

@@ -1,0 +1,6 @@
+kernel/drivers/net/wireless/realtek/rtw88/rtw88_core.ko
+kernel/drivers/net/wireless/realtek/rtw88/rtw88_8723x.ko
+kernel/drivers/net/wireless/realtek/rtw88/rtw88_8723d.ko
+kernel/drivers/net/wireless/realtek/rtw88/rtw88_8723ds.ko
+kernel/drivers/net/wireless/realtek/rtw88/rtw88_sdio.ko
+kernel/drivers/staging/rtl8723bs/r8723bs.ko

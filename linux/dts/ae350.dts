@@ -1,0 +1,924 @@
+// SPDX-License-Identifier: GPL-2.0+
+/*
+ * Copyright (C) 2019-20 Sean Anderson <seanga2@gmail.com>
+ * Copyright (C) 2020 Western Digital Corporation or its affiliates.
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+
+/ {
+	#address-cells = <1>;
+	#size-cells = <1>;
+	model = "gowin ae350";
+	compatible = "gowin,ae350";
+
+	aliases {
+		serial0 = &uart0;
+		serial1 = &uart1;
+	};
+
+	chosen {
+		bootargs = "earlycon console=ttyS0,115200n8";
+		stdout-path = "serial0:115200n8";
+	};
+
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+		/*
+		 * TODO(open): the PLMT input clock is not verified on the
+		 * current fabric.  100 MHz assumes the AHB/APB system domain;
+		 * the other candidate is RTC_CLK (10 MHz).  Measure (mtime
+		 * delta over a UART-timed interval) before any Linux boot.
+		 */
+		timebase-frequency = <100000000>;
+		CPU0: cpu@0 {
+			device_type = "cpu";
+			reg = <0>;
+			status = "okay";
+			compatible = "riscv";
+			riscv,isa = "rv32imafdc";
+			riscv,priv-major = <1>;
+			riscv,priv-minor = <10>;
+			mmu-type = "riscv,sv32";
+			/*
+			 * Declared by gowin_pll_ae350.ipc / ae350_customized_demo.v
+			 * / ae350_customized_demo.sdc (50 MHz x16).  Not verified by
+			 * STA (retained timing report: "No timing paths to get
+			 * frequency of ae350_core_clk!") and not measured in
+			 * hardware yet.
+			 */
+			clock-frequency = <800000000>;
+			i-cache-size = <0x8000>;
+			i-cache-line-size = <32>;
+			d-cache-size = <0x8000>;
+			d-cache-line-size = <32>;
+			/* L2=OFF: official AE350 documents define L1 only. */
+			CPU0_intc: interrupt-controller {
+				#interrupt-cells = <1>;
+				interrupt-controller;
+				compatible = "andestech,cpu-intc";
+			};
+		};
+	};
+
+	memory@0 {
+		device_type = "memory";
+		/* 1 GiB DDR3 memory (0x40000000 bytes). */
+		reg = <0x00000000 0x40000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/*
+		 * OpenSBI fw_jump region (FW_TEXT_START 0x00400000). The kernel
+		 * uses this builtin DTB (CONFIG_BUILTIN_DTB=y) and therefore
+		 * ignores OpenSBI's fdt_fixup reserved-memory nodes, so the
+		 * M-mode firmware region must be reserved here explicitly.
+		 */
+		mmode_resv0@400000 {
+			reg = <0x00400000 0x00400000>;
+			no-map;
+		};
+
+		/*
+		 * Fabric monitor window (0x04000000..0x0400FFFF) is excluded from
+		 * the 1 GiB memory node.
+		 */
+		monitor_resv@4000000 {
+			reg = <0x04000000 0x00010000>;
+			no-map;
+		};
+	};
+
+	/*
+	 * Read-only MTD over the A25 XIP alias of Flash A.  The alias is
+	 * biased: flash offset F appears at 0x7fa00000 + F, so slot 1
+	 * (flash 0x600000..0x7fffff) is 0x80000000..0x801fffff and slot 2
+	 * (flash 0xe00000..0xffffff) is 0x80800000..0x809fffff.
+	 *
+	 * The slots are deliberately separate devices.  The flash between
+	 * them (flash 0x800000..0xdfffff, alias 0x80200000..0x807fffff) is
+	 * the multiboot reservation and is not reliably readable through
+	 * the alias, so it must never be covered by one larger mapping.
+	 *
+	 * Read-only MTD only: no erase/program and no flash ID/SFDP path.
+	 * Read-only MTD only; slot 1 XIP readability covers 0x80000000..
+	 * 0x800ba7e7; slot 2 readability is not proven on hardware.
+	 */
+	flash_a_slot1: xip-rom@80000000 {
+		compatible = "gowin,ae350-xip-rom";
+		reg = <0x80000000 0x00200000>;
+		label = "flash-a-slot1";
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "slot1-boot";
+				reg = <0x00000000 0x00100000>;
+				read-only;
+			};
+
+			partition@100000 {
+				label = "slot1-fw_jump";
+				reg = <0x00100000 0x00040cb8>;
+				read-only;
+			};
+		};
+	};
+
+	flash_a_slot2: xip-rom@80800000 {
+		compatible = "gowin,ae350-xip-rom";
+		reg = <0x80800000 0x00200000>;
+		label = "flash-a-slot2";
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "slot2-free";
+				reg = <0x00000000 0x00200000>;
+				read-only;
+			};
+		};
+	};
+
+	/*
+	 * LiteSDCard reference clock feeding the PHY divider.  The official
+	 * fabric runs the SD glue at the 100 MHz system clock; the Linux
+	 * driver reads it with devm_clk_get()/clk_get_rate().
+	 */
+	sd_ref_clk: sd-ref-clock {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <100000000>;
+	};
+
+	/*
+	 * RXV SDHCI core reference.  The P2.1 fabric runs the RXV core from
+	 * DDR_CLK = 50 MHz; the SD clock generator is an even divider, so the
+	 * implemented maximum SDCLK is 25 MHz (half_period=1).  Do not describe
+	 * this as a 100 MHz source; Linux derives the divider from clk_xin.
+	 */
+	rxv_ref_clk: rxv-ref-clock {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <50000000>;
+	};
+
+	/*
+	 * Fixed 3.3 V card rail.  LiteSDCard has no controllable regulator;
+	 * this satisfies the binding's required vmmc-supply and the driver's
+	 * mmc_regulator_get_supply() path.
+	 */
+	sd_vmmc: regulator-sd-vmmc {
+		compatible = "regulator-fixed";
+		regulator-name = "sd-vmmc";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-always-on;
+	};
+
+	soc: soc {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		compatible = "simple-bus";
+		interrupt-parent = <&plic0>;
+		ranges;
+
+		//CONFIG_RISCV_M_MODE=y时,使用IE_TIE=7中断号
+		//cpu0_intc 3 为软中断
+		clint0: timer@e6000000 {
+			compatible = "andestech,ae350-clint", "ae350,clint0";
+			reg = <0xe6000000 0xC000>;
+			interrupts-extended = <&CPU0_intc 3>, <&CPU0_intc 7>;
+		};
+
+		plic0: interrupt-controller@e4000000 {
+			compatible = "riscv,plic0";
+			#interrupt-cells = <2>;
+			interrupt-controller;
+			reg = <0xe4000000 0x2000000>;
+			riscv,ndev=<71>;
+			interrupts-extended = <&CPU0_intc 11 &CPU0_intc 9>;
+		};
+
+		// plicsw: interrupt-controller@e6400000 {
+		// 	compatible = "andestech,plicsw";
+		// 	#interrupt-cells = <1>;
+		// 	interrupt-controller;
+		// 	reg = <0xe6400000 0x400000>;
+		// 	riscv,ndev=<2>;
+		// 	interrupts-extended = <&CPU0_intc 3
+		// 		&CPU1_intc 3
+		// 		&CPU2_intc 3
+		// 		&CPU3_intc 3>;
+		// };
+
+		plmt0: plmt@e6000000 {
+			compatible = "andestech,plmt0";
+			reg = <0xe6000000 0x100000>;
+			interrupts-extended = <&CPU0_intc 7>;
+		};
+
+
+
+		uart0: serial@f0300000 {
+			compatible = "ae350,uart0","ns16550a";
+			reg = <0xf0300000 0x1000>;
+			interrupts = <9 4>;
+			clock-frequency = <100000000>;
+			reg-shift = <2>;
+			reg-offset = <32>;
+			status = "disabled";
+		};
+
+		/*
+		 * Hardware UART1 at 0xF0200000, PLIC source 8 (MUG1029-1.3
+		 * section 5 memory map / interrupt table).  UART0 above is the
+		 * hardware UART2 console at 0xF0300000, source 9.  This node is
+		 * the R3 demo UART1 (Tx U22 / Rx V22); it is not the console.
+		 */
+		uart1: serial@f0200000 {
+			compatible = "ns16550a";
+			reg = <0xf0200000 0x1000>;
+			interrupts = <8 4>;
+			clock-frequency = <100000000>;
+			reg-shift = <2>;
+			reg-offset = <32>;
+			status = "okay";
+		};
+
+		/*
+		 * Andes atcspi200 at the AE350 SPI base (0xF0F00000, IRQ 4).
+		 * The fabric provides the controller (IPC ENABLE_SPI) and the
+		 * R231/R236 target MUX: cs0 is the on-board WS2812 data line
+		 * (H16, MOSI only), cs1 is the second on-board SPI NOR
+		 * ("Flash B", L25/T22/R21/P20/R20/R22) with SCLK/MOSI/CS/MISO
+		 * routed through the MUX.  Flash A remains on the separate
+		 * FLASH_SPI_* boot controller.
+		 *
+		 * The WS2812B is owned by the in-tree LED driver
+		 * (drivers/leds/rgb/leds-ws2812b.c, backported for this
+		 * tree): it registers the standard multicolor LED class
+		 * device /sys/class/leds/ws2812b (brightness and
+		 * multi_intensity attributes).  spidev must not claim cs0
+		 * because the LED driver owns that chip select; an "off"
+		 * black frame is written by setting brightness 0.  cs1 is
+		 * bound to jedec,spi-nor for the Flash B MTD device.
+		 */
+		spi0: spi@f0f00000 {
+			compatible = "andestech,atcspi200";
+			reg = <0xf0f00000 0x1000>;
+			interrupts = <4 4>;
+			/*
+			 * SCLK divider source, measured at ~50 MHz (R70/R71:
+			 * DIV=20 -> 1.19 MHz; 600k/300k requests match the
+			 * 50 MHz model).  This is not the APB PCLK: APB_CLK
+			 * stays 100 MHz per RTL/SDC, while this property is
+			 * what spi-atcspi200 uses as the divider source.
+			 * 50 MHz makes the 2.4 MHz LED request select DIV=10
+			 * (~2.27 MHz); the former 100 MHz value selected
+			 * DIV=20 (~1.19 MHz) and stretched the WS2812 zero
+			 * high time into a one (white LED).
+			 */
+			clock-frequency = <50000000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			num-cs = <2>;
+			/*
+			 * R231 fabric SPI target select (atcspi200 has one native
+			 * CS). 0 = WS2812/cs0, 1 = Flash B/cs1; the register is
+			 * serviced by the APB->WB bridge at 0xF8000500 and ignores
+			 * writes while the controller CS is asserted. The driver
+			 * writes it from set_cs, before transfer_one.
+			 *
+			 * cs1 is Flash B.  The atcspi200 flash@1 child below
+			 * is the official MTD binding: the driver supplies
+			 * spi-mem exec_op (one command+address+dummy+data
+			 * stream per hardware transfer) so jedec,spi-nor can
+			 * bind without the generic spi-mem fallback splitting
+			 * the operation across CS transactions.  The PL APB
+			 * SPI flash@1 below is kept in the tree for reference
+			 * but disabled so only one controller owns Flash B.
+			 * The select register is consumed by the driver for
+			 * both cs0 (WS2812) and cs1 (Flash B).
+			 */
+			andestech,cs-select-reg = <0xf8000500>;
+			status = "okay";
+
+			/*
+			 * WS2812B RGB LED on the controller MOSI (H16), one
+			 * pixel, GRB order.  The frequency is a request: the
+			 * atcspi200 divider lands on 2.380952 MHz effective
+			 * (T0H 420 ns / T1H 840 ns) for a 2.4 MHz request
+			 * (atcspi200_set_speed(), spi-atcspi200.c); the
+			 * driver logs the host-reported effective rate and
+			 * warns if it leaves the WS2812B timing window.
+			 * The former (disabled) mmc-spi-slot child and the
+			 * earlier spidev@0 node were removed: the SD-over-SPI
+			 * wiring D23/D24/H23/B25 is obsolete and spidev
+			 * cannot share cs0 with the LED driver.
+			 * label = "ws2812b" fixes the LED class device name
+			 * (/sys/class/leds/ws2812b); the LED core requires
+			 * label/function/color for fwnode naming.
+			 */
+			ws2812b@0 {
+				compatible = "gowin,ws2812b";
+				reg = <0>;
+				spi-max-frequency = <2400000>;
+				label = "ws2812b";
+				/*
+				 * Official WS2812 path on atcspi200 CS0.  This node is enabled
+				 * in every DTB built from this tree; the retired PL APB SPI
+				 * ws2812b@0 below stays disabled.  The 50 MHz clock-frequency
+				 * above makes the 2.4 MHz request land on DIV=10 (~2.27 MHz),
+				 * inside the WS2812B timing window.
+				 */
+				status = "okay";
+			};
+
+			/*
+			 * Flash B MTD on cs1 (R231/R236 fabric target select).
+			 * jedec,spi-nor binds through spi-mem -> the driver's
+			 * buffer-assembly exec_op -> one native-CS transfer.
+			 * 1 MHz keeps the shared MUX/pads and the 3-byte
+			 * address path well inside their characterised range;
+			 * SWP_KEEP leaves block-protection bits untouched at
+			 * probe.  This is an MTD binding, but the live fabric
+			 * must first provide a valid atcspi200 RX
+			 * sampling clock (R24) and a Flash B owner decision
+			 * before any hardware use.
+			 */
+			flash@1 {
+				compatible = "jedec,spi-nor";
+				reg = <1>;
+				spi-max-frequency = <1000000>;
+				spi-tx-bus-width = <1>;
+				spi-rx-bus-width = <1>;
+			};
+		};
+
+		/*
+		 * R3 PL APB SPI master at 0xF8002000 (fabric apb_spi_master.v,
+		 * 4 KiB register window).  It shares the WS2812 (CS0) and
+		 * Flash B (CS1) pads with the atcspi200 above through the
+		 * spi_pad_owner MUX; software selects the owner in the PL CS
+		 * register.  Its independent RX shift register is an
+		 * alternative Flash B path; the atcspi200 MTD binding above
+		 * is the official one for this image.
+		 *
+		 * Historical driver interface: drivers/spi/spi-ae350-apb.c
+		 * (polled, mode 0, 8-bit, software chip select); CS0 was the
+		 * archived PL WS2812 line and CS1 was Flash B.  The controller
+		 * is retired and disabled as of 2026-10-25; no driver binds it.
+		 * Register map: ID 0x00, CONTROL 0x04, CLKDIV 0x08, TXDATA
+		 * 0x0C, RXDATA 0x10, STATUS 0x14, CS 0x18, IRQ 0x1C,
+		 * SCRATCH 0x20.
+		 *
+		 * Flash B is W25Q128JV-class (expected JEDEC EF 40 18) on
+		 * cs1.  The official Flash B MTD binding is now flash@1 on
+		 * the atcspi200 above; the PL flash@1 child below is retained
+		 * in the tree but disabled so only one controller can own the
+		 * shared Flash B pads.  Both controllers arbitrate those pads
+		 * through spi_pad_owner; do not run transfers on both at the
+		 * same time via an external-DTB override.
+		 */
+		spi1: spi@f8002000 {
+			compatible = "ae350,apb-spi";
+			reg = <0xf8002000 0x1000>;
+			clock-frequency = <100000000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			num-cs = <2>;
+			/*
+			 * Retired 2026-10-25 (user path-1 selection): the PL APB
+			 * SPI controller is dormant; WS2812 is on atcspi200
+			 * CS0 and Flash B is on atcspi200 CS1. The node and its
+			 * disabled children are retained as archived history.
+			 * Do not re-enable without explicit user permission.
+			 */
+			status = "disabled";
+
+			/*
+			 * WS2812B RGB LED on the retired PL controller CS0 (H16).
+			 * The node is retained disabled so only the atcspi200 ws2812b@0
+			 * above can probe the LED driver and own H16.  Do not re-enable
+			 * this retired path.
+			 */
+			ws2812b@0 {
+				compatible = "gowin,ws2812b";
+				reg = <0>;
+				spi-max-frequency = <2400000>;
+				label = "ws2812b";
+				status = "disabled";
+			};
+
+			flash@1 {
+				compatible = "jedec,spi-nor";
+				reg = <1>;
+				spi-max-frequency = <1000000>;
+				spi-tx-bus-width = <1>;
+				spi-rx-bus-width = <1>;
+				/* Atcspi200 flash@1 owns Flash B (MTD). */
+				status = "disabled";
+			};
+		};
+
+		/*
+		 * Andes atcpit100 PWM at 0xf0400000 (PLIC 3).  The fabric enables
+		 * channel 1 (CH1_PWM = F25 LCD_BL); channel 2 (CH2_PWM = T17 FAN_PWM)
+		 * is not used by this tree: fan control is the I2C ADT7475 behind
+		 * PL PCA9548 0x71 port 0.  Channel 0 (external clock) and channel 3
+		 * are not wired.  The SBI timer is the PLMT (clint0/plmt0 above,
+		 * CONFIG_TIMER_PLMT=y), not this PIT block, so the PIT is free for
+		 * PWM.  The driver exposes a 3-channel pwmchip (hwpwm 0/1/2 = SoC
+		 * CH0/CH1/CH2, 1:1 register numbering; hwpwm 0 has no pin in this
+		 * fabric -- do not enable it).  #pwm-cells = <2> means <channel
+		 * period-ns>; the driver rejects inverted polarity and periods whose
+		 * count does not fit 16 bits (period > 655.35 us = < ~1.53 kHz at
+		 * the 100 MHz APB clock; prescale is fixed at 0).
+		 */
+		pwm0: pwm@f0400000 {
+			compatible = "andestech,atcpit100-pwm";
+			reg = <0xf0400000 0x1000>;
+			interrupts = <3 4>;
+			#pwm-cells = <2>;
+			status = "okay";
+		};
+
+		/*
+		 * Andes atcwdt200 watchdog at 0xf0500000.  The hardware WDT
+		 * is an NMI (MUG1029 Table 4-1) and the fork DTS example's
+		 * PLIC <3 4> conflicts with the PIT, so no interrupts
+		 * property is carried.  Enable preconditions: (1) a
+		 * "clock-frequency" property carrying the real WDT input
+		 * clock measured from the fabric -- atcwdt200_wdt.c reads it
+		 * with device_property_read_u32() and probe fails without it
+		 * (no value is guessed here); (2) the SMU reset-vector path
+		 * must exist, because SMU is disabled in this fabric and the
+		 * driver needs SMU to program the reset vector before a
+		 * software reset.  Keep disabled until both hold.
+		 */
+		wdt@f0500000 {
+			compatible = "andestech,atcwdt200";
+			reg = <0xf0500000 0x1000>;
+			status = "disabled";
+		};
+
+		/*
+		 * Andes atcrtc100 RTC at 0xf0600000 (PLIC 1 periodic,
+		 * 2 alarm).  The fabric feeds 10 MHz while the IP expects
+		 * 32768 Hz; keep disabled until a new clock source or
+		 * bitstream is available.
+		 */
+		rtc@f0600000 {
+			compatible = "andestech,atcrtc100";
+			reg = <0xf0600000 0x1000>;
+			interrupts = <1 4>, <2 4>;
+			status = "disabled";
+		};
+
+		/*
+		 * Andes atcgpio100 GPIO at 0xf0700000 (PLIC 7).  The AE350 GPIO IP
+		 * exposes 32 lines (wrapper "inout [31:0] GPIO" plus 32 IOBUFs);
+		 * ngpios = <32> replaces the driver's 16-pin default.  The board
+		 * GPIO allocation is the gpio-line-names table below.
+		 * gpio-controller/#gpio-cells are required by the phandle consumers
+		 * (gpio-keys, LiteSDCard cd-gpios); the backported probe reads only
+		 * "ngpios" and writes INT_ENABLE/DEBOUNCE_ENABLE masks of 0xFFFF
+		 * (lines 0-15 only, so GPIO31 card-detect has no hardware debounce).
+		 */
+		gpio: gpio@f0700000 {
+			compatible = "andestech,atcgpio100";
+			reg = <0xf0700000 0x1000>;
+			ngpios = <32>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			gpio-line-names =
+				"LED0", "LED1", "LED2", "LED3", "LED4", "LED5",
+				"KEY0", "KEY1", "KEY2", "KEY3",
+				"I2C_SEL0", "I2C_SEL1", "I2C_SEL2",
+				"PMOD1_0", "PMOD1_1", "PMOD1_2", "PMOD1_3",
+				"PMOD1_4", "PMOD1_5", "PMOD1_6", "PMOD1_7",
+				"PMOD2_0", "PMOD2_1", "PMOD2_2", "PMOD2_3",
+				"PMOD2_4", "PMOD2_5", "PMOD2_6", "PMOD2_7",
+				"I2S_PA_EN", "EEPROM_WP", "SD_CD_N";
+			interrupts = <7 4>;
+			wakeup-source;
+			status = "okay";
+
+			/*
+			 * I2S PA_EN is a fixed static GPIO, not PWM:
+			 * GPIO29 = H17, gpio-line-names[29] = "I2S_PA_EN",
+			 * CST PULL_MODE=DOWN.  This gpio-hog claims the line at
+			 * atcgpio100 probe and drives it once; the line is then not
+			 * available to userspace.
+			 *
+			 * PROVISIONAL polarity decision: output-low (= PA disabled
+			 * under the assumed active-high PA_EN) is the electrically
+			 * conservative default and matches the CST pull-down; the
+			 * PA_EN active level is not verified from the board schematics.
+			 * When audio is used, change "output-low" to "output-high" -- a
+			 * one-line DTB edit -- and rebuild the DTB.
+			 */
+			i2s-pa-en-hog {
+				gpio-hog;
+				gpios = <29 0>;
+				output-low;
+				line-name = "I2S_PA_EN";
+			};
+		};
+
+		/*
+		 * Andes atciic100 I2C at 0xf0a00000 (PLIC 6).  The fabric
+		 * now provides the controller (IPC ENABLE_I2C +
+		 * ENABLE_I2C_IO_PORTS; SoC pins K25/K26).  The bus is the
+		 * camera/CMOS I2C pair, selected by I2C_SEL[2:0] =
+		 * GPIO10-12.  The driver consumes no clock-frequency
+		 * property (internal fixed timing).
+		 */
+		i2c0: i2c@f0a00000 {
+			compatible = "andestech,atciic100";
+			reg = <0xf0a00000 0x1000>;
+			interrupts = <6 4>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "okay";
+
+			/*
+			 * No direct ADT7475 child on the common segment: the
+			 * fan/tach controller is the PL virtual ADT7475 at
+			 * 0x2e behind i2c-mux@71/i2c@0 (R102B).  A future
+			 * real chip on an external 0x70 channel would be a
+			 * child of i2c-mux@70/i2c@<channel>; no such wiring
+			 * exists in the board reference.
+			 */
+
+			/*
+			 * PL PCA9548-compatible target at 0x70 (R61/R70):
+			 * external 74HC4051 mux control.  Bit n selects
+			 * external channel n; a zero control byte parks the
+			 * PL target at channel 6 because the external mux
+			 * has no inhibit control.  Only the board EEPROM
+			 * channel is modelled; its child stays disabled
+			 * until the part/address is verified.  The direct
+			 * eeprom@50 child that used to sit on i2c0 was
+			 * moved here (R61).
+			 */
+			i2c-mux@70 {
+				compatible = "nxp,pca9548";
+				reg = <0x70>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+				i2c-mux-idle-disconnect;
+				status = "okay";
+
+				/* channel 2: board EEPROM, disabled until verified. */
+				i2c@2 {
+					#address-cells = <1>;
+					#size-cells = <0>;
+					reg = <2>;
+
+					eeprom@50 {
+						compatible = "atmel,24c02";
+						reg = <0x50>;
+						pagesize = <8>;
+						status = "disabled";
+					};
+				};
+			};
+
+			/*
+			 * PL PCA9548-compatible target at 0x71 (R61/R70):
+			 * eight address-gated virtual ports on the common
+			 * segment; they are not electrically isolated buses.
+			 *
+			 * Port 0 (i2c@0) is the PL virtual ADT7475 fan/
+			 * tach/PWM controller implemented by the R102B
+			 * fabric.  The pca954x driver writes 0x01 to 0x71
+			 * before probing the child; the PL target commits
+			 * that byte at STOP and only then ACKs 0x2e.
+			 *
+			 * Port 1 (i2c@1) is the former R102 TMP75 target.
+			 * It is disabled and retired: the Gowin ADC die
+			 * temperature has exactly one owner, the ADT7475
+			 * temp1 register (temp2/temp3 are driver aliases,
+			 * not independent sensors).  Fan control MUST use
+			 * the I2C controller; the former ATCPIT100 CH2 PWM
+			 * + pwm-fan + GPIO28 tach path is rejected (user
+			 * directive 2026-10-23).
+			 */
+			i2c-mux@71 {
+				compatible = "nxp,pca9548";
+				reg = <0x71>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+				i2c-mux-idle-disconnect;
+				status = "okay";
+
+				i2c@0 {
+					#address-cells = <1>;
+					#size-cells = <0>;
+					reg = <0>;
+
+					adt7475@2e {
+						compatible = "adi,adt7475";
+						reg = <0x2e>;
+						status = "okay";
+						label = "pl-adt7475";
+					};
+				};
+
+				i2c@1 {
+					#address-cells = <1>;
+					#size-cells = <0>;
+					reg = <1>;
+
+					tmp75@48 {
+						compatible = "ti,tmp75";
+						reg = <0x48>;
+						status = "disabled";
+					};
+				};
+			};
+		};
+
+		/*
+		 * Andes atcdmac300 DMA at 0xf0c00000 (PLIC 10).  Coherency
+		 * gate: the customized DDR bridge is unverified and the
+		 * platform declares no dma-coherent, so keep disabled in the
+		 * canonical tree.  The label lets a DT variant (for example
+		 * ae350-sd-dmac.dts) reference the controller for the LiteSD
+		 * hard-DMAC path.
+		 */
+		dmac0: dma@f0c00000 {
+			compatible = "andestech,atcdmac300";
+			reg = <0xf0c00000 0x1000>;
+			interrupts = <10 4>;
+			dma-channels = <8>;
+			#dma-cells = <1>;
+			dma-noncoherent;
+			status = "disabled";
+		};
+
+		/*
+		 * Andes atfsdc010 SDC at 0xf0e00000 (PLIC 18).  This vendor
+		 * variant is not in the deployed lineage (the Ext APB hosts
+		 * LiteSDCard) and needs a vendor-variant bitstream, so keep
+		 * disabled.  dmas/dma-names are omitted: the canonical tree
+		 * keeps the atcdmac300 node disabled.  Enabling additionally
+		 * requires either dmas/dma-names on this node or
+		 * MMC_FTSDC_DMA=n; note the current Kconfig default is
+		 * MMC_FTSDC_DMA=y and ftsdc_probe() treats a failed
+		 * dma_request_chan("rxtx") as a probe failure.
+		 */
+		mmc@f0e00000 {
+			compatible = "andestech,atfsdc010";
+			reg = <0xf0e00000 0x1000>;
+			interrupts = <18 4>;
+			max-frequency = <100000000>;
+			clock-freq-min-max = <400000 100000000>;
+			fifo-depth = <16>;
+			dma-noncoherent;
+			status = "disabled";
+		};
+
+		/*
+		 * LiteX LiteSDCard behind the ext-APB apb_to_wb_bridge: CSRs
+		 * phy/core/reader/writer/irq at 0xf8000000/100/200/300/400
+		 * (+0x100 each).  The AE350 fabric hosts this glue; U-Boot drives
+		 * the same register map.  IRQ = EXT_INT[8] = IRQ_GP8_SOURCE =
+		 * PLIC source 18, level-high (the bit8<->GP8 identity is inferred;
+		 * the driver falls back to polling if the IRQ cannot be requested).
+		 * The driver requires clocks and vmmc-supply; the binding is
+		 * Documentation/devicetree/bindings/mmc/litex,mmc.yaml.
+		 */
+		litex_mmc: mmc@f8000000 {
+			compatible = "litex,mmc";
+			reg = <0xf8000000 0x100>,	/* phy    */
+			      <0xf8000100 0x100>,	/* core   */
+			      <0xf8000200 0x100>,	/* reader */
+			      <0xf8000300 0x100>,	/* writer */
+			      <0xf8000400 0x100>;	/* irq    */
+			reg-names = "phy", "core", "reader", "writer", "irq";
+
+			clocks = <&sd_ref_clk>;
+			vmmc-supply = <&sd_vmmc>;
+
+			interrupt-parent = <&plic0>;
+			interrupts = <18 4>;
+
+			bus-width = <4>;
+			max-frequency = <50000000>;
+			cap-sd-highspeed;
+			no-1-8-v;
+
+			/*
+			 * Card detect: SD_CD_N on SoC GPIO31 (J15, board
+			 * pull-up present, active-low).  Firmware must keep
+			 * this line an input (the pad is dual-use with the
+			 * PL observer tap).
+			 */
+			cd-gpios = <&gpio 31 GPIO_ACTIVE_LOW>;
+
+			status = "okay";
+		};
+		/*
+		 * RXV SDHCI on the AE350 Extended APB subwindow
+		 * 0xf8002000..0xf8002fff (top: u_rxv_sdio_engine).  The
+		 * dormant PL APB SPI controller at the same address is
+		 * retired/disabled under path 1; WS2812 remains on the
+		 * atcspi200 CS0 path above.  The eight PMOD0 pads carry the
+		 * 3.3 V SD bus; the adapter pinout is an offline-proposed map
+		 * until it is physically checked.
+		 *
+		 * This canonical base keeps RXV DISABLED.  RXV is enabled only
+		 * by the dedicated ae350-rxv.dts/overlay and only on an
+		 * RXV-containing, timing-qualified fabric.  PIO only:
+		 * CAPABILITIES bit 22 (SDMA) is cleared by sdhci-caps-mask;
+		 * the fabric SDMA manager is a null fault sink, not memory.
+		 * IRQ = EXT_INT[9]; MUG1029-1.3 section 4.2 maps PLIC source
+		 * 19 to IRQ_GP9_SOURCE.  Source 18 remains the LiteSDCard host.
+		 * The hardware interrupt delivery itself is still unverified.
+		 */
+		rxv_mmc: mmc@f8002000 {
+			compatible = "arasan,sdhci-8.9a";
+			reg = <0xf8002000 0x1000>;
+			clocks = <&rxv_ref_clk>, <&rxv_ref_clk>;
+			clock-names = "clk_xin", "clk_ahb";
+			interrupt-parent = <&plic0>;
+			interrupts = <19 4>;
+			bus-width = <4>;
+			max-frequency = <25000000>;
+			no-1-8-v;
+			no-mmc;
+			no-sd;
+			broken-cd;
+			disable-wp;
+			sdhci-caps-mask = <0x0 0x00400000>;
+			status = "disabled";
+		};
+
+		eth: ethernet@e8000000 {
+			compatible = "litex,liteeth";
+			reg = <0xe8000000 0x800>,	/* mac    : LiteEth CSR        */
+			      <0xe8000800 0x800>,	/* mdio   : PHY CRG + MDIO CSR */
+			      <0xe8001000 0x5000>;	/* buffer : 8 RX + 2 TX slots  */
+			reg-names = "mac", "mdio", "buffer";
+
+			interrupt-parent = <&plic0>;
+			/* PLIC source 4 = IRQ_GP0_SOURCE (AE350 SDK). The board's disabled spi0
+			 * also claims <4 4> though the SDK says SPI = 5; reconcile the board PLIC
+			 * map before enabling both.
+			 */
+			interrupts = <4 4>;
+
+			/* P3b-2 geometry (2026-10-28): 8 RX * 0x800 = 0x4000,
+			 * TX base 0xE8005000, RX/TX select word bit 12.
+			 */
+			litex,rx-slots = <8>;
+			litex,tx-slots = <2>;
+			litex,slot-size = <0x800>;
+
+			local-mac-address = [ 02 00 00 00 00 01 ];
+			phy-handle = <&eth_phy>;
+
+			/*
+			 * 2026-10-21 source-of-truth fix: LiteEth is enabled in
+			 * the tracked tree, not through a one-off external-DTB
+			 * override.  Rebuilding this DTS must always yield an
+			 * enabled eth node; the B3/kernel builders enforce it.
+			 */
+			status = "okay";
+
+			mdio {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				eth_phy: ethernet-phy@0 {
+					reg = <0>;
+				};
+			};
+		};
+	};
+
+	/*
+	 * Four user keys: KEY0..KEY3 = GPIO6..GPIO9, pins
+	 * K16/F15/G15/G16.  All four are board-pulled high and read 0 when
+	 * pressed (U4/USR_RST is the only pull-down exception, handled in the
+	 * CST/RTL), hence GPIO_ACTIVE_LOW.  Codes follow the board silk names
+	 * (KEY_0..KEY_3).
+	 */
+	gpio-keys {
+		compatible = "gpio-keys";
+
+		key-0 {
+			label = "KEY0";
+			gpios = <&gpio 6 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_0>;
+		};
+
+		key-1 {
+			label = "KEY1";
+			gpios = <&gpio 7 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_1>;
+		};
+
+		key-2 {
+			label = "KEY2";
+			gpios = <&gpio 8 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_2>;
+		};
+
+		key-3 {
+			label = "KEY3";
+			gpios = <&gpio 9 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_3>;
+		};
+	};
+
+	/*
+	 * Six user GPIO LEDs (LED0..LED5 = GPIO0..GPIO5, pins
+	 * M25/N21/N23/R26/J14/L20).  The board LEDs are active-low
+	 * (ae350_customized_demo.v port comment), hence GPIO_ACTIVE_LOW:
+	 * default-state "off" leaves the pads driven high.  The atcgpio100
+	 * pads reset as inputs (CHANNELDIR reset 0x0); leds-gpio claims each
+	 * line and sets direction at probe.  No line overlaps gpio-keys
+	 * (GPIO6..GPIO9), the I2S PA_EN hog (GPIO29), or the LiteSDCard
+	 * card detect (GPIO31).
+	 */
+	leds {
+		compatible = "gpio-leds";
+
+		led-0 {
+			label = "led0";
+			gpios = <&gpio 0 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-1 {
+			label = "led1";
+			gpios = <&gpio 1 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-2 {
+			label = "led2";
+			gpios = <&gpio 2 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-3 {
+			label = "led3";
+			gpios = <&gpio 3 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-4 {
+			label = "led4";
+			gpios = <&gpio 4 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-5 {
+			label = "led5";
+			gpios = <&gpio 5 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+	};
+
+	/*
+	 * LCD backlight on ATCPIT100 PWM channel 1 (F25 = LCD_BL, 3V3).
+	 * 20 kHz (period 50 us = 5000 counts at the 100 MHz APB clock,
+	 * inside the driver's 16-bit period-counter range).  With no
+	 * brightness-levels property the pwm-backlight driver builds its
+	 * default CIE1931 table; the default brightness index is max/2
+	 * (an index, not 50% duty), ~18.4% duty (~9.2 us of the 50 us
+	 * period) once the driver's first-enable programming is fixed.
+	 * The LCD_BL active level is not yet verified in hardware, and
+	 * the boot brightness can be set later via brightness-levels /
+	 * default-brightness-level once it is.
+	 */
+	backlight: backlight {
+		compatible = "pwm-backlight";
+		pwms = <&pwm0 1 50000>;
+	};
+
+};
+
+&uart0 {
+	status = "okay";
+};

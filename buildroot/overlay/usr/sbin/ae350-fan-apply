@@ -1,0 +1,661 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Author: Rosemary_HSN
+set -u
+
+CONF=/etc/ae350-fan.conf
+HWMON_ROOT=/sys/class/hwmon
+WRITE_ERRORS=0
+# Probe the low end of the curve. Hardware characterization (2026-11-09) shows
+# raw 0 is slow (~2.7k RPM at the standard bit) and raw 64 is near max (~4.3k);
+# points 48/224 sit in a saturated/overshoot region and cannot discriminate.
+DETECT_RAW_LOW=0
+DETECT_RAW_HIGH=64
+# The driver caches tach values for 2 s; 6 s also covers fan inertia and the
+# startup overshoot seen between 0 and ~48 raw.
+DETECT_SETTLE_S=6
+DETECT_MIN_MARGIN_RPM=60
+DETECT_RETURN_TOL_RPM=60
+POLARITY_CHIP=0
+POLARITY_APPLIED=0
+
+die() {
+	printf 'ae350-fan-apply: ERROR: %s\n' "$*" >&2
+	exit 1
+}
+
+trim() {
+	_trim_s=$1
+	_trim_s=${_trim_s#"${_trim_s%%[![:space:]]*}"}
+	_trim_s=${_trim_s%"${_trim_s##*[![:space:]]}"}
+	printf '%s' "$_trim_s"
+}
+
+require_uint() {
+	_name=$1
+	_value=$2
+	_min=$3
+	_max=$4
+	case "$_value" in
+	''|*[!0-9]*) die "$_name must be an unsigned decimal integer without leading zeros (got '$_value')" ;;
+	0|[1-9]*) ;;
+	*) die "$_name must be an unsigned decimal integer without leading zeros (got '$_value')" ;;
+	esac
+	if [ "${#_value}" -gt 9 ]; then
+		die "$_name is too long (got '$_value')"
+	fi
+	if [ "$_value" -lt "$_min" ] || [ "$_value" -gt "$_max" ]; then
+		die "$_name=$_value is outside the allowed range $_min..$_max"
+	fi
+}
+
+require_int() {
+	_name=$1
+	_value=$2
+	_min=$3
+	_max=$4
+	case "$_value" in
+	''|*[!0-9-]*) die "$_name must be a decimal integer without leading zeros (got '$_value')" ;;
+	-) die "$_name must be a decimal integer without leading zeros (got '$_value')" ;;
+	0|[1-9]*)
+		case "$_value" in
+		*[!0-9]*) die "$_name must be a decimal integer without leading zeros (got '$_value')" ;;
+		esac
+		;;
+	-[1-9]*)
+		_digits=${_value#-}
+		case "$_digits" in
+		*[!0-9]*) die "$_name must be a decimal integer without leading zeros (got '$_value')" ;;
+		esac
+		;;
+	*) die "$_name must be a decimal integer without leading zeros (got '$_value')" ;;
+	esac
+	if [ "${#_value}" -gt 10 ]; then
+		die "$_name is too long (got '$_value')"
+	fi
+	if [ "$_value" -lt "$_min" ] || [ "$_value" -gt "$_max" ]; then
+		die "$_name=$_value is outside the allowed range $_min..$_max"
+	fi
+}
+
+logical_to_raw() {
+	_pct=$1
+	_raw=$(( (_pct * 255 + 50) / 100 ))
+	if [ "$_raw" -lt 0 ]; then
+		_raw=0
+	elif [ "$_raw" -gt 255 ]; then
+		_raw=255
+	fi
+	printf '%s\n' "$_raw"
+}
+
+read_attr() {
+	cat "$HWMON/$1" 2>/dev/null
+}
+
+write_attr() {
+	_attr=$1
+	_value=$2
+	_path=$HWMON/$_attr
+	if [ ! -e "$_path" ]; then
+		printf 'ae350-fan-apply: ERROR: missing sysfs attribute %s\n' "$_path" >&2
+		WRITE_ERRORS=$((WRITE_ERRORS + 1))
+		return 1
+	fi
+	if printf '%s\n' "$_value" > "$_path"; then
+		return 0
+	fi
+	printf 'ae350-fan-apply: ERROR: failed to write %s=%s\n' "$_attr" "$_value" >&2
+	WRITE_ERRORS=$((WRITE_ERRORS + 1))
+	return 1
+}
+
+verify_exact() {
+	_attr=$1
+	_want=$2
+	_got=$(read_attr "$_attr")
+	if [ "$_got" != "$_want" ]; then
+		printf 'ae350-fan-apply: ERROR: %s readback %s, expected %s\n' "$_attr" "${_got:-<missing>}" "$_want" >&2
+		WRITE_ERRORS=$((WRITE_ERRORS + 1))
+		return 1
+	fi
+	return 0
+}
+
+verify_near() {
+	_attr=$1
+	_want=$2
+	_tol=$3
+	_got=$(read_attr "$_attr")
+	case "$_got" in
+	''|*[!0-9-]*)
+		printf 'ae350-fan-apply: ERROR: %s readback is invalid (%s)\n' "$_attr" "${_got:-<missing>}" >&2
+		WRITE_ERRORS=$((WRITE_ERRORS + 1))
+		return 1
+		;;
+	esac
+	_diff=$((_got - _want))
+	if [ "$_diff" -lt 0 ]; then
+		_diff=$((-_diff))
+	fi
+	if [ "$_diff" -gt "$_tol" ]; then
+		printf 'ae350-fan-apply: ERROR: %s readback %s, expected %s +/- %s\n' "$_attr" "$_got" "$_want" "$_tol" >&2
+		WRITE_ERRORS=$((WRITE_ERRORS + 1))
+		return 1
+	fi
+	return 0
+}
+
+_fan_rpm() {
+	_fr=$(read_attr fan1_input 2>/dev/null)
+	case "$_fr" in ''|*[!0-9]*) printf '%s\n' -1; return 0 ;; esac
+	printf '%s\n' "$_fr"
+}
+
+fail_safe() {
+	_fs_bit=${POLARITY_APPLIED:-0}
+	_fs_src=last-applied
+	if [ -n "${HWMON:-}" ] && [ -n "${I2CGET:-}" ]; then
+		_fs_cfg=$(chip_get 0x5c 2>/dev/null)
+		case "$_fs_cfg" in
+		''|*[!0-9a-fA-Fx]*) : ;; # read failed: keep last successfully applied bit
+		*) if [ "$(( _fs_cfg & 0x10 ))" -ne 0 ]; then _fs_bit=1; else _fs_bit=0; fi; _fs_src=actual ;;
+		esac
+	fi
+	if [ -n "${HWMON:-}" ]; then
+		write_attr pwm1_enable 1
+		if [ "${POLARITY_CONFIRMED:-0}" = 1 ]; then
+			# We know which bit4 gives the standard direction (POLARITY_CHIP).
+			# Drive full speed immediately: raw 255 when the applied bit is
+			# that standard bit, raw 0 when it is the opposite (inverted) bit.
+			if [ "$_fs_bit" -eq "${POLARITY_CHIP:-0}" ]; then
+				write_attr pwm1 255
+			else
+				write_attr pwm1 0
+			fi
+		else
+			# Polarity not yet confirmed: probe both levels past the driver
+			# cache and keep the faster one. Unreadable tach (-1) is unknown,
+			# not 0 RPM; a tie keeps raw 255.
+			write_attr pwm1 255
+			sleep "$DETECT_SETTLE_S"
+			_fs_r255=$(_fan_rpm)
+			write_attr pwm1 0
+			sleep "$DETECT_SETTLE_S"
+			_fs_r0=$(_fan_rpm)
+			if [ "$_fs_r255" -ge 0 ] && [ "$_fs_r0" -ge 0 ] && [ "$_fs_r0" -gt "$_fs_r255" ]; then
+				: # both readable and raw 0 leaves the fan faster
+			else
+				write_attr pwm1 255
+			fi
+		fi
+	fi
+	printf 'ae350-fan-apply: FAIL-SAFE: fan driven to full speed (%s chip 0x5C[4]=%s)\n' "$_fs_src" "$_fs_bit" >&2
+}
+
+skip_guard() {
+	if [ "${DETECT_SKIPPED:-0}" = 1 ]; then
+		fail_safe
+		[ "${WRITE_ERRORS:-0}" -ne 0 ] && exit 1
+		exit 0
+	fi
+	return 0
+}
+
+[ -e "$CONF" ] || die "missing config $CONF"
+[ -f "$CONF" ] || die "config $CONF is not a regular file"
+[ -r "$CONF" ] || die "config $CONF is not readable"
+
+command -v stat >/dev/null 2>&1 || die "cannot verify ownership of $CONF: stat is not available"
+_uid=$(stat -c '%u' "$CONF" 2>/dev/null) || die "cannot stat config $CONF"
+[ "$_uid" = "0" ] || die "config $CONF must be owned by root (uid 0), found uid $_uid"
+_mode=$(stat -c '%a' "$CONF" 2>/dev/null) || die "cannot read the mode of $CONF"
+case "$_mode" in
+*[!0-7]*) die "config $CONF has an unexpected mode '$_mode'" ;;
+esac
+if [ $(( 0$_mode & 022 )) -ne 0 ]; then
+	die "config $CONF must not be group- or world-writable (mode $_mode)"
+fi
+
+FAN_MODE=
+PWM_AUTO_CHANNEL=
+PWM_POLARITY=
+PWM_FREQ=
+PWM_MIN_PERCENT=
+PWM_MAX_PERCENT=
+TEMP_LOW_C=
+TEMP_HIGH_C=
+TEMP_MAX_C=
+TEMP_CRIT_C=
+TEMP_CRIT_HYST_C=
+FAN_TACH_MIN_RPM=
+TEMP_MIN_C=
+
+_cr=$(printf '\r')
+_lineno=0
+_line=
+while IFS= read -r _line || [ -n "$_line" ]; do
+	_lineno=$((_lineno + 1))
+	_line=${_line%"$_cr"}
+	_line=$(trim "$_line")
+	[ -z "$_line" ] && continue
+	case "$_line" in
+	"#"*) continue ;;
+	esac
+	case "$_line" in
+	*=*) ;;
+	*) die "malformed config line $_lineno in $CONF: expected KEY=VALUE" ;;
+	esac
+	_key=$(trim "${_line%%=*}")
+	_value=$(trim "${_line#*=}")
+	[ -n "$_key" ] || die "malformed config line $_lineno in $CONF: empty key"
+	case "$_key" in
+	FAN_MODE) FAN_MODE=$_value ;;
+	PWM_AUTO_CHANNEL) PWM_AUTO_CHANNEL=$_value ;;
+	PWM_POLARITY) PWM_POLARITY=$_value ;;
+	PWM_FREQ) PWM_FREQ=$_value ;;
+	PWM_MIN_PERCENT) PWM_MIN_PERCENT=$_value ;;
+	PWM_MAX_PERCENT) PWM_MAX_PERCENT=$_value ;;
+	TEMP_LOW_C) TEMP_LOW_C=$_value ;;
+	TEMP_HIGH_C) TEMP_HIGH_C=$_value ;;
+	TEMP_MAX_C) TEMP_MAX_C=$_value ;;
+	TEMP_CRIT_C) TEMP_CRIT_C=$_value ;;
+	TEMP_CRIT_HYST_C) TEMP_CRIT_HYST_C=$_value ;;
+	FAN_TACH_MIN_RPM) FAN_TACH_MIN_RPM=$_value ;;
+	TEMP_MIN_C) TEMP_MIN_C=$_value ;;
+	*) die "unknown config key '$_key' at line $_lineno in $CONF" ;;
+	esac
+done < "$CONF"
+
+[ -n "$FAN_MODE" ] || die "missing or empty FAN_MODE in $CONF"
+[ -n "$PWM_AUTO_CHANNEL" ] || die "missing or empty PWM_AUTO_CHANNEL in $CONF"
+[ -n "$PWM_POLARITY" ] || die "missing or empty PWM_POLARITY in $CONF"
+[ -n "$PWM_FREQ" ] || die "missing or empty PWM_FREQ in $CONF"
+[ -n "$PWM_MIN_PERCENT" ] || die "missing or empty PWM_MIN_PERCENT in $CONF"
+[ -n "$PWM_MAX_PERCENT" ] || die "missing or empty PWM_MAX_PERCENT in $CONF"
+[ -n "$TEMP_LOW_C" ] || die "missing or empty TEMP_LOW_C in $CONF"
+[ -n "$TEMP_HIGH_C" ] || die "missing or empty TEMP_HIGH_C in $CONF"
+[ -n "$TEMP_MAX_C" ] || die "missing or empty TEMP_MAX_C in $CONF"
+[ -n "$TEMP_CRIT_C" ] || die "missing or empty TEMP_CRIT_C in $CONF"
+[ -n "$TEMP_CRIT_HYST_C" ] || die "missing or empty TEMP_CRIT_HYST_C in $CONF"
+[ -n "$FAN_TACH_MIN_RPM" ] || die "missing or empty FAN_TACH_MIN_RPM in $CONF"
+[ -n "$TEMP_MIN_C" ] || die "missing or empty TEMP_MIN_C in $CONF"
+
+case "$FAN_MODE" in
+auto|manual) ;;
+*) die "FAN_MODE must be 'auto' or 'manual' (got '$FAN_MODE')" ;;
+esac
+
+case "$PWM_POLARITY" in
+normal|inverted|auto) ;;
+*) die "PWM_POLARITY must be 'normal', 'inverted', or 'auto' (got '$PWM_POLARITY')" ;;
+esac
+if [ "$PWM_POLARITY" = "inverted" ] && [ "$FAN_MODE" = "auto" ]; then
+	die "PWM_POLARITY=inverted with FAN_MODE=auto would reverse the thermal curve (raw-up -> RPM-down); use PWM_POLARITY=normal/auto for auto, or inverted with FAN_MODE=manual"
+fi
+
+case "$PWM_AUTO_CHANNEL" in
+all) PWM_AUTO_CHANNEL_MASK=7 ;;
+local) PWM_AUTO_CHANNEL_MASK=2 ;;
+remote1) PWM_AUTO_CHANNEL_MASK=1 ;;
+remote2) PWM_AUTO_CHANNEL_MASK=4 ;;
+1|2|4|6|7) PWM_AUTO_CHANNEL_MASK=$PWM_AUTO_CHANNEL ;;
+*) die "PWM_AUTO_CHANNEL must be all, local, remote1, remote2, or 1/2/4/6/7 (got '$PWM_AUTO_CHANNEL')" ;;
+esac
+
+require_uint PWM_FREQ "$PWM_FREQ" 1 1000000
+require_uint PWM_MIN_PERCENT "$PWM_MIN_PERCENT" 0 100
+require_uint PWM_MAX_PERCENT "$PWM_MAX_PERCENT" 0 100
+if [ "$PWM_MIN_PERCENT" -gt "$PWM_MAX_PERCENT" ]; then
+	die "PWM_MIN_PERCENT=$PWM_MIN_PERCENT must not exceed PWM_MAX_PERCENT=$PWM_MAX_PERCENT"
+fi
+
+require_int TEMP_MIN_C "$TEMP_MIN_C" -40 125
+require_int TEMP_LOW_C "$TEMP_LOW_C" -40 125
+require_int TEMP_HIGH_C "$TEMP_HIGH_C" -40 125
+require_int TEMP_MAX_C "$TEMP_MAX_C" -40 127
+require_int TEMP_CRIT_C "$TEMP_CRIT_C" -40 127
+require_uint TEMP_CRIT_HYST_C "$TEMP_CRIT_HYST_C" 0 15
+require_uint FAN_TACH_MIN_RPM "$FAN_TACH_MIN_RPM" 0 65535
+
+if [ "$TEMP_MIN_C" -gt "$TEMP_LOW_C" ] ||
+   [ "$TEMP_LOW_C" -gt "$TEMP_HIGH_C" ] ||
+   [ "$TEMP_HIGH_C" -gt "$TEMP_CRIT_C" ] ||
+   [ "$TEMP_MAX_C" -gt "$TEMP_CRIT_C" ] ||
+   [ "$TEMP_MIN_C" -gt "$TEMP_MAX_C" ]; then
+	die "temperature ordering must satisfy TEMP_MIN_C <= TEMP_LOW_C <= TEMP_HIGH_C <= TEMP_CRIT_C and TEMP_MIN_C <= TEMP_MAX_C <= TEMP_CRIT_C"
+fi
+
+_auto_range=$((TEMP_HIGH_C - TEMP_LOW_C))
+if [ "$_auto_range" -lt 2 ] || [ "$_auto_range" -gt 80 ]; then
+	die "TEMP_HIGH_C - TEMP_LOW_C must be 2..80 C for the ADT7475 auto range (got ${_auto_range} C)"
+fi
+
+TEMP_MIN_MILLI=$((TEMP_MIN_C * 1000))
+TEMP_LOW_MILLI=$((TEMP_LOW_C * 1000))
+TEMP_HIGH_MILLI=$((TEMP_HIGH_C * 1000))
+TEMP_MAX_MILLI=$((TEMP_MAX_C * 1000))
+TEMP_CRIT_MILLI=$((TEMP_CRIT_C * 1000))
+TEMP_CRIT_HYST_MILLI=$(((TEMP_CRIT_C - TEMP_CRIT_HYST_C) * 1000))
+POLARITY_EFFECTIVE=normal
+POLARITY_CHIP=0
+POLARITY_CONFIRMED=0
+DETECT_SKIPPED=0
+
+HWMON=
+_i=0
+while [ -z "$HWMON" ] && [ "$_i" -lt 10 ]; do
+	for _dir in "$HWMON_ROOT"/hwmon*; do
+		[ -d "$_dir" ] || continue
+		[ -r "$_dir/name" ] || continue
+		_name=
+		IFS= read -r _name < "$_dir/name" || continue
+		[ "$_name" = "adt7475" ] || continue
+		HWMON=$_dir
+		break
+	done
+	[ -n "$HWMON" ] && break
+	_i=$((_i + 1))
+	sleep 1
+done
+
+if [ -z "$HWMON" ]; then
+	printf 'ae350-fan-apply: ERROR: no adt7475 hwmon device under %s\n' "$HWMON_ROOT" >&2
+	exit 1
+fi
+
+I2CGET=$(command -v i2cget || true)
+[ -n "$I2CGET" ] || { printf 'ae350-fan-apply: ERROR: i2cget is required for chip readback\n' >&2; exit 1; }
+I2CSET=$(command -v i2cset || true)
+[ -n "$I2CSET" ] || { printf 'ae350-fan-apply: ERROR: i2cset is required for polarity apply\n' >&2; exit 1; }
+_dev=$(readlink -f "$HWMON/device" 2>/dev/null) || { printf 'ae350-fan-apply: ERROR: cannot resolve hwmon device\n' >&2; exit 1; }
+_busaddr=${_dev##*/}
+case "$_busaddr" in
+[0-9]*-[0-9a-fA-F]*) ;;
+*) printf 'ae350-fan-apply: ERROR: unexpected i2c device name %s\n' "$_busaddr" >&2; exit 1 ;;
+esac
+I2C_BUS=${_busaddr%%-*}
+I2C_ADDR=0x${_busaddr##*-}
+
+chip_get() {
+	"$I2CGET" -f -y "$I2C_BUS" "$I2C_ADDR" "$1" 2>/dev/null
+}
+
+chip_set_5c() {
+	if "$I2CSET" -f -y "$I2C_BUS" "$I2C_ADDR" 0x5c "$1" 2>/dev/null; then
+		POLARITY_APPLIED=$(( ($1 >> 4) & 1 ))
+		return 0
+	fi
+	return 1
+}
+
+polarity_detect_skip() {
+	# Polarity could not be determined. Do not guess the bit4 state; the main
+	# flow sees DETECT_SKIPPED and drives the fan to full speed instead of
+	# applying the thermal curve with an unknown polarity.
+	printf 'ae350-fan-apply: polarity detection skipped: %s\n' "$1" >&2
+	DETECT_SKIPPED=1
+	return 0
+}
+
+detect_level() {
+	write_attr pwm1 "$1" || return 1
+	sleep "$DETECT_SETTLE_S"
+	_r=$(read_attr fan1_input)
+	case "$_r" in
+	''|*[!0-9]*) return 1 ;;
+	esac
+	printf '%s\n' "$_r"
+}
+
+probe_bit4() {
+	# One arm of the bidirectional polarity probe.  $1 is the chip 0x5C[4]
+	# state to test (0 or 1).  Apply it, enter manual mode, then drive the
+	# raw PWM low -> high -> low bracket.  Return 0 only if the settled RPM
+	# shows the standard direction at this bit4: the high level beats BOTH
+	# low samples by >= DETECT_MIN_MARGIN_RPM and the two low samples return
+	# within DETECT_RETURN_TOL_RPM.  Hard i2c/read failures are fatal.
+	_pb_bit=$1
+	if [ "$_pb_bit" -eq 1 ]; then
+		_pb_fin=$(( DETECT_BASE | 0x10 ))
+	else
+		_pb_fin=$DETECT_BASE
+	fi
+	if ! chip_set_5c "$(printf '0x%02x' "$_pb_fin")"; then
+		fail_safe; printf 'ae350-fan-apply: ERROR: cannot write chip 0x5C\n' >&2; exit 1
+	fi
+	_pb_rd=$(chip_get 0x5c)
+	case "$_pb_rd" in
+	''|*[!0-9a-fA-Fx]*) fail_safe; printf 'ae350-fan-apply: ERROR: cannot read chip 0x5C after write\n' >&2; exit 1 ;;
+	esac
+	if [ "$(( _pb_rd & 0x10 ))" -ne "$(( _pb_bit * 16 ))" ]; then
+		fail_safe; printf 'ae350-fan-apply: ERROR: chip 0x5C bit4 readback mismatch\n' >&2; exit 1
+	fi
+	write_attr pwm1_enable 1 || { fail_safe; printf 'ae350-fan-apply: ERROR: could not enter manual mode\n' >&2; exit 1; }
+	verify_exact pwm1_enable 1 || { fail_safe; printf 'ae350-fan-apply: ERROR: manual-mode readback failed\n' >&2; exit 1; }
+	PROBE_LO1=$(detect_level "$DETECT_PROBE_LO") || { fail_safe; printf 'ae350-fan-apply: ERROR: could not read tach at raw %s\n' "$DETECT_PROBE_LO" >&2; exit 1; }
+	PROBE_HI=$(detect_level "$DETECT_PROBE_HI") || { fail_safe; printf 'ae350-fan-apply: ERROR: could not read tach at raw %s\n' "$DETECT_PROBE_HI" >&2; exit 1; }
+	PROBE_LO2=$(detect_level "$DETECT_PROBE_LO") || { fail_safe; printf 'ae350-fan-apply: ERROR: could not read tach at raw %s\n' "$DETECT_PROBE_LO" >&2; exit 1; }
+	chip_expect 0x30 "$(printf '0x%02x' "$DETECT_PROBE_LO")"
+	_pb_d1=$(( PROBE_HI - PROBE_LO1 ))
+	_pb_d2=$(( PROBE_HI - PROBE_LO2 ))
+	_pb_ret=$(( PROBE_LO2 - PROBE_LO1 ))
+	[ "$_pb_ret" -lt 0 ] && _pb_ret=$((-_pb_ret))
+	if [ "$_pb_d1" -ge "$DETECT_MIN_MARGIN_RPM" ] &&
+	   [ "$_pb_d2" -ge "$DETECT_MIN_MARGIN_RPM" ] &&
+	   [ "$_pb_ret" -le "$DETECT_RETURN_TOL_RPM" ]; then
+		return 0
+	fi
+	return 1
+}
+
+detect_polarity() {
+	# Bidirectional selection: probe chip 0x5C[4]=0 first, then bit4=1, and
+	# keep whichever state makes raw-up -> RPM-up (the standard logical
+	# direction).  This works on the current inverted board and on a future
+	# corrected board, so the same rootfs always exposes duty-up -> RPM-up.
+	# The driver caches tach values for 2 s, so each level settles DETECT_SETTLE_S
+	# (cache + fan inertia).  A low->high->low bracket must show the high
+	# level beating BOTH low samples and the low samples returning; a single
+	# low/high pair would accept a monotonic drift as a false response.
+	_cfg=$(chip_get 0x5c)
+	case "$_cfg" in
+	''|*[!0-9a-fA-Fx]*) polarity_detect_skip "cannot read chip 0x5C"; return 0 ;;
+	esac
+	_rpm=$(read_attr fan1_input)
+	case "$_rpm" in
+	''|*[!0-9]*) polarity_detect_skip "cannot read current fan1_input"; return 0 ;;
+	esac
+	if [ "$_rpm" -lt "$FAN_TACH_MIN_RPM" ]; then
+		polarity_detect_skip "fan speed ${_rpm} RPM below ${FAN_TACH_MIN_RPM} RPM"
+		return 0
+	fi
+	_i=1
+	while [ "$_i" -le 3 ]; do
+		_t_i=$(read_attr "temp${_i}_input")
+		case "$_t_i" in
+		''|*[!0-9]*) polarity_detect_skip "cannot read temp${_i}_input"; return 0 ;;
+		esac
+		if [ "$_t_i" -ge "$TEMP_HIGH_MILLI" ]; then
+			polarity_detect_skip "temp${_i}_input at or above high knee"
+			return 0
+		fi
+		_i=$((_i + 1))
+	done
+	DETECT_BASE=$(( _cfg & 0xEF ))
+	DETECT_PROBE_LO=$DETECT_RAW_LOW
+	DETECT_PROBE_HI=$DETECT_RAW_HIGH
+	[ "$DETECT_PROBE_LO" -lt "$PWM_MIN_RAW" ] && DETECT_PROBE_LO=$PWM_MIN_RAW
+	[ "$DETECT_PROBE_HI" -gt "$PWM_MAX_RAW" ] && DETECT_PROBE_HI=$PWM_MAX_RAW
+	if [ $(( DETECT_PROBE_HI - DETECT_PROBE_LO )) -lt 40 ]; then
+		polarity_detect_skip "probe span ${DETECT_PROBE_LO}..${DETECT_PROBE_HI} too small for configured caps"
+		return 0
+	fi
+	_selected=
+	if probe_bit4 0; then
+		_selected=0
+		_SEL_LO1=$PROBE_LO1; _SEL_HI=$PROBE_HI; _SEL_LO2=$PROBE_LO2
+	else
+		_ARM0_LO1=$PROBE_LO1; _ARM0_HI=$PROBE_HI; _ARM0_LO2=$PROBE_LO2
+		if probe_bit4 1; then
+			_selected=1
+			_SEL_LO1=$PROBE_LO1; _SEL_HI=$PROBE_HI; _SEL_LO2=$PROBE_LO2
+		else
+			_ARM1_LO1=$PROBE_LO1; _ARM1_HI=$PROBE_HI; _ARM1_LO2=$PROBE_LO2
+		fi
+	fi
+	if [ -z "$_selected" ]; then
+		# Restore the originally programmed bit4 (both probes changed it).
+		chip_set_5c "$(printf '0x%02x' "$_cfg")" >/dev/null 2>&1 || true
+		polarity_detect_skip "no clear standard-direction result at bit4=0 (rpm ${_ARM0_LO1}->${_ARM0_HI}->${_ARM0_LO2}) or bit4=1 (rpm ${_ARM1_LO1}->${_ARM1_HI}->${_ARM1_LO2})"
+		return 0
+	fi
+	_fin=$DETECT_BASE
+	[ "$_selected" -eq 1 ] && _fin=$(( _fin | 0x10 ))
+	if ! chip_set_5c "$(printf '0x%02x' "$_fin")"; then
+		fail_safe; printf 'ae350-fan-apply: ERROR: cannot apply polarity\n' >&2; exit 1
+	fi
+	_chk=$(chip_get 0x5c)
+	case "$_chk" in
+	''|*[!0-9a-fA-Fx]*) fail_safe; printf 'ae350-fan-apply: ERROR: cannot read chip 0x5C after apply\n' >&2; exit 1 ;;
+	esac
+	if [ "$(( _chk & 0x10 ))" -ne "$(( _selected * 16 ))" ]; then
+		fail_safe; printf 'ae350-fan-apply: ERROR: applied polarity readback mismatch\n' >&2; exit 1
+	fi
+	POLARITY_CHIP=$_selected
+	POLARITY_EFFECTIVE=normal
+	POLARITY_CONFIRMED=1
+	printf 'ae350-fan-apply: polarity selected chip0x5C[4]=%s (raw %s->%s->%s rpm %s->%s->%s) logical=standard\n' \
+		"$_selected" "$DETECT_PROBE_LO" "$DETECT_PROBE_HI" "$DETECT_PROBE_LO" \
+		"$_SEL_LO1" "$_SEL_HI" "$_SEL_LO2"
+}
+
+chip_expect() {
+	_attr=$1
+	_want=$2
+	_got=$(chip_get "$_attr")
+	if [ "$_got" != "$_want" ]; then
+		printf 'ae350-fan-apply: ERROR: chip register %s=%s, expected %s\n' "$_attr" "${_got:-<missing>}" "$_want" >&2
+		WRITE_ERRORS=$((WRITE_ERRORS + 1))
+	fi
+}
+
+PWM_MIN_RAW=$(logical_to_raw "$PWM_MIN_PERCENT")
+PWM_MAX_RAW=$(logical_to_raw "$PWM_MAX_PERCENT")
+if [ "$PWM_MIN_RAW" -ge "$PWM_MAX_RAW" ]; then
+	die "auto points must ascend (min raw $PWM_MIN_RAW >= max raw $PWM_MAX_RAW)"
+fi
+if [ "$PWM_POLARITY" = "auto" ]; then
+	detect_polarity
+else
+	case "$PWM_POLARITY" in
+	normal) POLARITY_CHIP=0; POLARITY_EFFECTIVE=normal ;;
+	inverted) POLARITY_CHIP=1; POLARITY_EFFECTIVE=inverted ;;
+	esac
+	_cfg=$(chip_get 0x5c)
+	case "$_cfg" in
+	''|*[!0-9a-fA-Fx]*) printf 'ae350-fan-apply: ERROR: cannot read chip 0x5C\n' >&2; exit 1 ;;
+	esac
+	_base=$(( _cfg & 0xEF ))
+	if [ "$POLARITY_CHIP" -eq 1 ]; then _fin=$(( _base | 0x10 )); else _fin=$_base; fi
+	chip_set_5c "$(printf '0x%02x' "$_fin")" || { fail_safe; printf 'ae350-fan-apply: ERROR: cannot apply polarity\n' >&2; exit 1; }
+fi
+skip_guard
+printf 'ae350-fan-apply: polarity chip0x5C[4]=%s (%s) (config=%s); logical 0%%->raw %s, logical 100%%->raw %s\n' \
+	"$POLARITY_CHIP" "$POLARITY_EFFECTIVE" "$PWM_POLARITY" "$(logical_to_raw 0)" "$(logical_to_raw 100)"
+
+for _n in 1 2 3; do
+	write_attr "temp${_n}_min" "$TEMP_MIN_MILLI"
+	write_attr "temp${_n}_max" "$TEMP_MAX_MILLI"
+	write_attr "temp${_n}_crit" "$TEMP_CRIT_MILLI"
+	write_attr "temp${_n}_crit_hyst" "$TEMP_CRIT_HYST_MILLI"
+	write_attr "temp${_n}_auto_point1_temp" "$TEMP_LOW_MILLI"
+	write_attr "temp${_n}_auto_point2_temp" "$TEMP_HIGH_MILLI"
+	verify_exact "temp${_n}_min" "$TEMP_MIN_MILLI"
+	verify_exact "temp${_n}_max" "$TEMP_MAX_MILLI"
+	verify_exact "temp${_n}_crit" "$TEMP_CRIT_MILLI"
+	verify_exact "temp${_n}_crit_hyst" "$TEMP_CRIT_HYST_MILLI"
+	verify_exact "temp${_n}_auto_point1_temp" "$TEMP_LOW_MILLI"
+done
+
+write_attr fan1_min "$FAN_TACH_MIN_RPM"
+write_attr pwm1_freq "$PWM_FREQ"
+write_attr pwm1_auto_point1_pwm "$PWM_MIN_RAW"
+write_attr pwm1_auto_point2_pwm "$PWM_MAX_RAW"
+verify_near fan1_min "$FAN_TACH_MIN_RPM" 10
+verify_exact pwm1_auto_point1_pwm "$PWM_MIN_RAW"
+verify_exact pwm1_auto_point2_pwm "$PWM_MAX_RAW"
+
+chip_expect 0x64 "$(printf '0x%02x' "$PWM_MIN_RAW")"
+chip_expect 0x38 "$(printf '0x%02x' "$PWM_MAX_RAW")"
+chip_expect 0x67 "$(printf '0x%02x' "$((TEMP_LOW_C + 64))")"
+chip_expect 0x6a "$(printf '0x%02x' "$((TEMP_CRIT_C + 64))")"
+_cfg=$(chip_get 0x5c)
+case "$_cfg" in
+''|*[!0-9a-fA-Fx]*) printf 'ae350-fan-apply: ERROR: cannot read PWM config 0x5C\n' >&2; WRITE_ERRORS=$((WRITE_ERRORS + 1)) ;;
+*) if [ "$(( _cfg & 0x10 ))" -ne "$(( POLARITY_CHIP * 16 ))" ]; then
+	printf 'ae350-fan-apply: ERROR: PWM polarity bit mismatch (0x5C=%s expect[4]=%s)\n' "$_cfg" "$POLARITY_CHIP" >&2
+	WRITE_ERRORS=$((WRITE_ERRORS + 1))
+   fi ;;
+esac
+
+if [ "$WRITE_ERRORS" -ne 0 ]; then
+	fail_safe
+	printf 'ae350-fan-apply: %s error(s); refusing to enable automatic fan control\n' "$WRITE_ERRORS" >&2
+	exit 1
+fi
+
+case "$FAN_MODE" in
+auto)
+	write_attr pwm1_auto_channels_temp "$PWM_AUTO_CHANNEL_MASK"
+	verify_exact pwm1_auto_channels_temp "$PWM_AUTO_CHANNEL_MASK"
+	if [ "$WRITE_ERRORS" -ne 0 ]; then
+		fail_safe
+		printf 'ae350-fan-apply: auto-channel write/readback failed; not enabling auto mode\n' >&2
+		exit 1
+	fi
+	write_attr pwm1_enable 2
+	verify_exact pwm1_enable 2
+	_cfg=$(chip_get 0x5c)
+	if [ -z "$_cfg" ] || [ $((_cfg & 0xE0)) -ne $((0xC0)) ] || [ "$(( _cfg & 0x10 ))" -ne "$(( POLARITY_CHIP * 16 ))" ]; then
+		printf 'ae350-fan-apply: ERROR: auto/all mode or polarity not programmed in chip (0x5C=%s)\n' "${_cfg:-<missing>}" >&2
+		WRITE_ERRORS=$((WRITE_ERRORS + 1))
+	fi
+	;;
+manual)
+	write_attr pwm1_enable 1
+	verify_exact pwm1_enable 1
+	write_attr pwm1 "$PWM_MIN_RAW"
+	verify_exact pwm1 "$PWM_MIN_RAW"
+	;;
+esac
+
+if [ "$WRITE_ERRORS" -ne 0 ]; then
+	fail_safe
+	printf 'ae350-fan-apply: %s error(s) after mode selection\n' "$WRITE_ERRORS" >&2
+	exit 1
+fi
+
+sleep 2
+_rpm=$(read_attr fan1_input)
+case "$_rpm" in
+''|*[!0-9]*) printf 'ae350-fan-apply: ERROR: invalid fan1_input (%s)\n' "${_rpm:-<missing>}" >&2; WRITE_ERRORS=$((WRITE_ERRORS + 1)) ;;
+*) if [ "$_rpm" -lt "$FAN_TACH_MIN_RPM" ]; then
+	printf 'ae350-fan-apply: ERROR: fan1_input=%s RPM below minimum %s RPM\n' "$_rpm" "$FAN_TACH_MIN_RPM" >&2
+	WRITE_ERRORS=$((WRITE_ERRORS + 1))
+   fi ;;
+esac
+if [ "$WRITE_ERRORS" -ne 0 ]; then
+	fail_safe
+	printf 'ae350-fan-apply: live fan/tach gate failed\n' >&2
+	exit 1
+fi
+
+printf 'ae350-fan-apply: hwmon=%s mode=%s polarity=%s fan1_input=%s RPM\n' "$HWMON" "$FAN_MODE" "$POLARITY_EFFECTIVE" "$_rpm"
+printf 'ae350-fan-apply: temp min/max/crit/hyst_abs=%s/%s/%s/%s millidegC; curve low/high=%s/%s millidegC; fan1_min=%s RPM\n' \
+	"$TEMP_MIN_MILLI" "$TEMP_MAX_MILLI" "$TEMP_CRIT_MILLI" "$TEMP_CRIT_HYST_MILLI" \
+	"$TEMP_LOW_MILLI" "$TEMP_HIGH_MILLI" "$FAN_TACH_MIN_RPM"
+printf 'ae350-fan-apply: pwm1_freq=%s Hz; auto_point1_raw=%s auto_point2_raw=%s; auto_channels=%s\n' \
+	"$PWM_FREQ" "$PWM_MIN_RAW" "$PWM_MAX_RAW" "$PWM_AUTO_CHANNEL_MASK"
+printf 'ae350-fan-apply: driver-cache readback PASS; chip-direct 0x5C/0x67/0x6A/0x64/0x38/0x5C checks PASS\n'
+exit 0

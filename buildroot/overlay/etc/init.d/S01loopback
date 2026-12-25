@@ -1,0 +1,32 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Author: Rosemary_HSN
+#
+# AE350: bring up loopback before the network service.
+# The interface file already declares "auto lo", but this makes lo
+# available even if ifupdown is absent or network startup fails early.
+#
+case "$1" in
+    start)
+        if command -v ip >/dev/null 2>&1 && ip link set lo up; then
+            echo "S01loopback: lo up"
+            exit 0
+        fi
+        if command -v ifconfig >/dev/null 2>&1 && ifconfig lo up; then
+            echo "S01loopback: lo up"
+            exit 0
+        fi
+        echo "S01loopback: failed to bring up lo" >&2
+        exit 1
+        ;;
+    stop)
+        ;;
+    restart|reload)
+        "$0" stop
+        "$0" start
+        ;;
+    *)
+        echo "Usage: $0 {start|stop|restart}"
+        exit 1
+        ;;
+esac

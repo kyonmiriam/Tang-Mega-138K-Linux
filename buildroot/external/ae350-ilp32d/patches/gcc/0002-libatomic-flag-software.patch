@@ -1,0 +1,70 @@
+From: AE350 R16 offline lane <noreply@localhost>
+Subject: [PATCH] libatomic: software atomic_flag on AE350 RV32
+
+The flag.c out-of-line atomic_flag helpers are expanded by GCC to
+amoor.w when the A extension is enabled.  Use the libatomic-internal
+pthread mutex and plain byte load/store instead so no hardware atomic
+instruction remains on the single-hart AE350.
+
+This is valid only for the single-hart AE350 profile.
+
+--- a/libatomic/flag.c
++++ b/libatomic/flag.c
+@@ -24,6 +24,9 @@
+ #include "libatomic_i.h"
+ 
+ #include <stdatomic.h>
++#include <pthread.h>
++
++static pthread_mutex_t libat_flag_lock = PTHREAD_MUTEX_INITIALIZER;
+ 
+ /* Out-of-line versions of <stdatomic.h> flag functions.  */
+ 
+@@ -32,7 +35,13 @@
+ _Bool
+ (atomic_flag_test_and_set) (volatile atomic_flag *object)
+ {
+-  return atomic_flag_test_and_set (object);
++  volatile unsigned char *p = (volatile unsigned char *)object;
++  _Bool old;
++  pthread_mutex_lock (&libat_flag_lock);
++  old = *p;
++  *p = 1;
++  pthread_mutex_unlock (&libat_flag_lock);
++  return old;
+ }
+ 
+ /* Atomically set *OBJECT to true, returning the previous value, with
+@@ -42,7 +51,14 @@
+ (atomic_flag_test_and_set_explicit) (volatile atomic_flag *object,
+ 				     memory_order order)
+ {
+-  return atomic_flag_test_and_set_explicit (object, order);
++  volatile unsigned char *p = (volatile unsigned char *)object;
++  _Bool old;
++  (void)order;
++  pthread_mutex_lock (&libat_flag_lock);
++  old = *p;
++  *p = 1;
++  pthread_mutex_unlock (&libat_flag_lock);
++  return old;
+ }
+ 
+ /* Atomically set *OBJECT to false.  */
+@@ -50,7 +66,7 @@
+ void
+ (atomic_flag_clear) (volatile atomic_flag *object)
+ {
+-  atomic_flag_clear (object);
++  *(volatile unsigned char *)object = 0;
+ }
+ 
+ /* Atomically set *OBJECT to false, with memory affected according to
+@@ -60,5 +76,6 @@
+ (atomic_flag_clear_explicit) (volatile atomic_flag *object,
+ 			      memory_order order)
+ {
+-  return atomic_flag_clear_explicit (object, order);
++  (void)order;
++  *(volatile unsigned char *)object = 0;
+ }

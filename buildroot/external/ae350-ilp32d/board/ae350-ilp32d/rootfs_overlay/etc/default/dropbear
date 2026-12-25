@@ -1,0 +1,2 @@
+# Author: Rosemary_HSN
+DROPBEAR_ARGS="-s -g"

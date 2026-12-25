@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: GPL-2.0+
+/*
+ * Dedicated RXV SDHCI DTS for the AE350 RXV experiment.
+ *
+ * The canonical ae350.dts keeps rxv_mmc disabled.  This tree includes the
+ * canonical base and enables the RXV node only for an RXV-containing,
+ * timing-qualified fabric.  The retired PL APB SPI controller at
+ * 0xf8002000 stays disabled.
+ */
+
+#include "ae350.dts"
+
+&{/aliases} {
+	mmc0 = &litex_mmc;
+	mmc1 = &rxv_mmc;
+};
+
+&rxv_mmc {
+	status = "okay";
+};

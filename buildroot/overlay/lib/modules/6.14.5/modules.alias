@@ -1,0 +1,9 @@
+# Aliases extracted from modules themselves.
+alias sdio:c*v024CdD723* rtw88_8723ds
+alias sdio:c*v024CdD724* rtw88_8723ds
+alias sdio:c*v024CdB723* r8723bs
+alias sdio:c*v024Cd0627* r8723bs
+alias sdio:c*v024Cd0626* r8723bs
+alias sdio:c*v024Cd0623* r8723bs
+alias sdio:c*v024Cd0525* r8723bs
+alias sdio:c*v024Cd0523* r8723bs

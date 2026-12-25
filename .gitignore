@@ -1,0 +1,8 @@
+# Build outputs
+/out/
+__pycache__/
+*.pyc
+
+# Editor / OS
+.DS_Store
+*~

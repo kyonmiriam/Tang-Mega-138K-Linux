@@ -1,0 +1,5 @@
+# Author: Rosemary_HSN
+source "$BR2_EXTERNAL_R106A_PATH/package/fastfetch/Config.in"
+source "$BR2_EXTERNAL_R106A_PATH/package/ae350-sync/Config.in"
+source "$BR2_EXTERNAL_R106A_PATH/package/p7zip-full/Config.in"
+source "$BR2_EXTERNAL_R106A_PATH/package/fio-ae350/Config.in"

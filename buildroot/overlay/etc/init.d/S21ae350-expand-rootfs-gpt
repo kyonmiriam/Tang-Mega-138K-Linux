@@ -1,0 +1,68 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Author: Rosemary_HSN
+# S21ae350-expand-rootfs-gpt - one-shot BusyBox-init wrapper (GPT)
+#
+# Installed as /etc/init.d/S21ae350-expand-rootfs-gpt together with
+# /usr/sbin/ae350-expand-rootfs-gpt.
+#
+# Runs after the GPT p2 rootfs is mounted read-write (rcS S21, before
+# networking). This wrapper only runs when the root filesystem is p2
+# (/dev/mmcblk0p2).  With the initrd boot flow /proc/cmdline has no root=
+# token, so the mounted root device in /proc/mounts is also accepted.
+# It does not run for MBR p5 images or any other root device.
+#
+# The expander writes the GPT table and then either updates the live kernel
+# table with partx or exits 10 (reboot required). This wrapper permits at most
+# one reboot (attempt counter <= 2) so a failure cannot boot-loop.
+
+PATH=/sbin:/usr/sbin:/bin:/usr/bin
+LC_ALL=C
+export LC_ALL
+
+EXPAND=${AE350_EXPAND_BIN:-/usr/sbin/ae350-expand-rootfs-gpt}
+STATE_DIR=${AE350_EXPAND_STATE_DIR:-/var/lib/ae350-expand}
+CMDLINE_FILE=${AE350_EXPAND_TEST_CMDLINE_FILE:-/proc/cmdline}
+MOUNTS_FILE=${AE350_EXPAND_TEST_MOUNTS_FILE:-/proc/mounts}
+TOOL_DIR=${AE350_EXPAND_TOOL_DIR:-/usr/lib/ae350-expand/bin}
+
+[ -x "$EXPAND" ] || exit 0
+
+root_ok=0
+case " $(cat "$CMDLINE_FILE" 2>/dev/null) " in
+*" root=/dev/mmcblk0p2 "*) root_ok=1 ;;
+esac
+if [ "$root_ok" -eq 0 ] && grep -q '^/dev/mmcblk0p2 / ' "$MOUNTS_FILE" 2>/dev/null; then
+	root_ok=1
+fi
+[ "$root_ok" -eq 1 ] || exit 0
+
+if [ -d "$TOOL_DIR" ]; then
+	"$EXPAND" --auto --tool-dir "$TOOL_DIR"
+else
+	"$EXPAND" --auto
+fi
+rc=$?
+
+case "$rc" in
+0)
+	exit 0
+	;;
+10)
+	attempts=$(cat "$STATE_DIR/attempts" 2>/dev/null || printf 0)
+	case "$attempts" in
+	'' | *[!0-9]*) attempts=0 ;;
+	esac
+	if [ "$attempts" -lt 2 ]; then
+		printf '%s\n' "ae350-expand-gpt: rebooting to apply the new GPT partition table" >/dev/console 2>/dev/null
+		sync
+		reboot -f
+	else
+		printf '%s\n' "ae350-expand-gpt: reboot required but attempt limit reached" >/dev/console 2>/dev/null
+	fi
+	exit 0
+	;;
+*)
+	exit 0
+	;;
+esac

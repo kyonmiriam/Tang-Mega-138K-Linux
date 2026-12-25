@@ -1,0 +1,2 @@
+# Author: Rosemary_HSN
+source "$BR2_EXTERNAL_AE350_ILP32D_PATH/package/gcc-target/Config.in"

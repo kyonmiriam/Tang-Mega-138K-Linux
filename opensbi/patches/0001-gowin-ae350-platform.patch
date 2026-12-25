@@ -1,0 +1,1738 @@
+diff --git a/firmware/fw_base.S b/firmware/fw_base.S
+index 0c5c65c..4488b3f 100644
+--- a/firmware/fw_base.S
++++ b/firmware/fw_base.S
+@@ -17,6 +17,23 @@
+ #define BOOT_LOTTERY_ACQUIRED		1
+ #define BOOT_STATUS_BOOT_HART_DONE	1
+ 
++/*
++ * Single source of truth for whether this hart implements CSR_MSTATUSH (0x310).
++ *
++ * On RV32 the base privileged architecture requires mstatush, but the Andes A25
++ * in the Gowin AE350 fabric does not: an access to 0x310 raises an
++ * illegal-instruction trap (hardware-confirmed 2026-09-25 by the
++ * window-trap-telemetry boot, mcause=2 mepc=0x8010033a mtval=0x3102b073). The
++ * normal (non-H) trap path already reflects this by invoking
++ * TRAP_SAVE_MEPC_MSTATUS / TRAP_SAVE_INFO / TRAP_RESTORE_MEPC_MSTATUS with
++ * have_mstatush=0; CLEAR_MDT now uses the same value, so it never emits the
++ * mstatush access on this hart. The H-extension trap path keeps 1 because
++ * mstatush is implied by H on RV32.
++ */
++#ifndef FW_HAVE_MSTATUSH
++#define FW_HAVE_MSTATUSH 0
++#endif
++
+ .macro	MOV_3R __d0, __s0, __d1, __s1, __d2, __s2
+ 	add	\__d0, \__s0, zero
+ 	add	\__d1, \__s1, zero
+@@ -31,21 +48,289 @@
+ 	add	\__d4, \__s4, zero
+ .endm
+ 
+-.macro CLEAR_MDT tmp
++/*
++ * Clear the MDT (M-mode double-trap) state where it exists.
++ *
++ * have_mstatush must be 1 only if CSR_MSTATUSH (0x310) is implemented; on this
++ * A25 it is not (see FW_HAVE_MSTATUSH above). The .if keeps the mstatush
++ * access out of the image when the hart does not implement it, using exactly
++ * the same have_mstatush value the surrounding trap-save macro was invoked
++ * with. On RV64 the MDT bit lives in mstatus and mstatush never exists.
++ */
++.macro CLEAR_MDT tmp, have_mstatush
+ #if __riscv_xlen == 32
++	.if \have_mstatush
+ 	li 	\tmp, MSTATUSH_MDT
+ 	csrc	CSR_MSTATUSH, \tmp
++	.endif
+ #else
+ 	li 	\tmp, MSTATUS_MDT
+ 	csrc	CSR_MSTATUS, \tmp
+ #endif
+ .endm
+ 
++#ifdef FW_XIP_SPLIT_RELOC
++/*
++ * Raw early-boot UART marker facility (FW_XIP_SPLIT_RELOC only, so the
++ * single-base opensbi_fwjump_xip image stays byte-identical).
++ *
++ * The markers below are deliberately independent of the OpenSBI console, of
++ * the device tree and of a working data cache: they write single tokens
++ * straight to the UART2 ns16550a transmit holding register at 0xF0300000 using
++ * the same bounded THRE poll and register-reload discipline the hardware-proven
++ * stage-0 loader and Option-B stub use. Each marker is emitted unconditionally
++ * so that the absence of a later token localises a silent hang to a checkpoint.
++ */
++.macro XIP_MARK token
++	mv	t6, a0
++	li	a0, \token
++	call	_xip_mark
++	mv	a0, t6
++.endm
++
++/*
++ * Stackless labelled-hex telemetry for the embedded-FDT staging block: emits a
++ * three-byte label (for example "*S="), the eight lowercase hex digits of \reg
++ * and a newline, all through the proven raw UART2 path. It fully preserves a0
++ * (the reset HART id) and \reg, which must be an s-register because the called
++ * emitters clobber only t0-t5. It never reads memory, the FDT or the console.
++ */
++.macro XIP_HEX label, reg
++	mv	s10, a0
++	mv	s11, \reg
++	li	a0, \label
++	call	_xip_mark
++	mv	a0, s11
++	call	_xip_puthex
++	li	a0, 0x0000000A
++	call	_xip_mark
++	mv	a0, s10
++.endm
++#endif
++
+ 	.section .entry, "ax", %progbits
+ 	.align 3
+ 	.globl _start
+ 	.globl _start_warm
+ _start:
++#ifdef FW_XIP_SPLIT_RELOC
++	/*
++	 * Install the containment trap handler before the first in-image read
++	 * (.data copy), the cache enable or the relocation walk, initialise the
++	 * UART2 transmitter directly, then emit the entry token. A trap is then
++	 * reported as *T/mcause/mepc instead of silently spinning.
++	 */
++	lla	t0, _xip_trap
++	csrw	CSR_MTVEC, t0
++	call	_xip_uart_init
++	XIP_MARK	0x0A452A	/* *E  OpenSBI _start reached (pre .data copy) */
++#endif
++#ifdef FW_XIP_SPLIT
++	/*
++	 * Split XIP-code/DDR-data image: the executable image is fetched in
++	 * place from Flash (VMA 0x80000000, LMA 0x00600000) but .data lives at
++	 * its DDR VMA and is not present there until copied. Copy the .data
++	 * initial bytes from their XIP-mapped flash location to DDR before the
++	 * first .data access (the boot lottery below). Source and destination
++	 * are word aligned and the copy is bounded by _data_start/_data_end.
++	 *
++	 * This runs BEFORE the AE350 cache enable below so it uses exactly the
++	 * uncached in-image read path that the option-B stub proved on the
++	 * production fabric (MCACHE_CTL=0 during the table install). Running it
++	 * with L1D enabled is a separately unproven condition; moving it here
++	 * removes that residual dependency.
++	 */
++	lla	t0, _data_load_start	/* XIP-mapped flash source */
++	lla	t1, _data_start		/* DDR destination */
++	lla	t2, _data_end
++1:
++	bgeu	t1, t2, 2f
++	lw	t3, 0(t0)
++	sw	t3, 0(t1)
++	addi	t0, t0, 4
++	addi	t1, t1, 4
++	j	1b
++2:
++#ifdef FW_XIP_SPLIT_RELOC
++	/*
++	 * Non-vacuous .data copy proof. `_xip_data_probe` is a .data word whose
++	 * build-time content is the immediate 0x5A5AA5A5 and whose flash LMA is
++	 * in the same high XIP offset class as the rest of the .data image. Read
++	 * the staged DDR copy back and compare it with that immediate; a
++	 * zero-returning in-image read leaves 0 and fails here. `fence w,rw`
++	 * orders the copy stores ahead of the uncached read (candidate C4).
++	 */
++	fence	w, rw
++	lla	t0, _xip_data_probe
++	lw	t1, 0(t0)
++	li	t2, 0x5A5AA5A5
++	bne	t1, t2, .Lxip_data_bad
++	XIP_MARK	0x0A442A	/* *D  .data copied to DDR, probe verified */
++	j	.Lxip_data_done
++.Lxip_data_bad:
++	XIP_MARK	0x0A642A	/* *d  .data copy probe FAILED */
++.Lxip_data_halt:
++	wfi
++	j	.Lxip_data_halt
++.Lxip_data_done:
++#endif
++#ifdef FW_XIP_SPLIT_RELOC
++	/*
++	 * Relocated split image: also stage the embedded FDT into its writable
++	 * DDR slot here, before the AE350 cache enable below, using the same
++	 * uncached in-image read discipline as the .data copy. The stock
++	 * FW_FDT_PATH/FW_JUMP_FDT_ADDR path copies fw_fdt_bin after
++	 * csrsi 0x7ca,3, i.e. as a cache-enabled in-image read; on this fabric
++	 * the only in-image data read proven on hardware is the uncached
++	 * single-beat word path (Option-B, flash 0x20EC), and the .data copy
++	 * above is placed before the cache enable for the same reason. The later
++	 * stock relocation becomes a no-op because a1 will already equal
++	 * fw_next_arg1().
++	 *
++	 * Both header fields are read with 32-bit loads: the earlier byte-load
++	 * size decode depended on an independently unproven lbu-from-XIP path.
++	 * fdt_totalsize is a big-endian 32-bit field, so its raw little-endian
++	 * word is byte-swapped in registers. The DTB header is stored in on-disk
++	 * FDT byte order, so the magic bytes D0 0D FE ED load as the raw
++	 * little-endian word 0xEDFE0DD0, not the canonical big-endian
++	 * 0xD00DFEED; the earlier check compared the raw word against the
++	 * big-endian constant and therefore failed for every correctly staged
++	 * FDT.
++	 */
++	lla	t0, fw_fdt_bin		/* XIP-mapped FDT source (VMA) */
++	lla	t1, _fw_fdt_start	/* DDR staging destination */
++	lw	t2, 4(t0)		/* raw little-endian totalsize field */
++	/* bswap32(t2): raw little-endian word -> big-endian field value */
++	srli	t3, t2, 24
++	srli	t4, t2, 8
++	li	t6, 0xff00
++	and	t4, t4, t6
++	slli	t5, t2, 8
++	li	t6, 0xff0000
++	and	t5, t5, t6
++	slli	t2, t2, 24
++	or	t2, t2, t4
++	or	t2, t2, t5
++	or	t2, t2, t3		/* t2 = fdt_totalsize */
++	mv	s8, t2			/* keep the computed size for telemetry */
++	add	t2, t1, t2		/* staged end = dest + totalsize */
++	/* Clamp to the .fw_fdt reservation so a corrupt size cannot run away. */
++	lla	t6, _fw_fdt_start
++	li	t4, 0x4000
++	add	t6, t6, t4
++	bltu	t2, t6, 3f
++	add	t2, t6, zero
++3:
++	bgeu	t1, t2, 4f
++	lw	t3, 0(t0)
++	sw	t3, 0(t1)
++	addi	t0, t0, 4
++	addi	t1, t1, 4
++	j	3b
++4:
++	fence	w, rw
++	/*
++	 * Decisive FDT-staging telemetry, emitted before the magic check: the
++	 * source VMA, the DDR destination, the byte-swapped fdt_totalsize, the
++	 * raw first word read from fw_fdt_bin and the raw first word read back
++	 * from the staged _fw_fdt_start. All of it is raw UART2 output with no
++	 * console, FDT or cache dependency. Expected for a correct image:
++	 *   *A=8011D020 *B=001A4000 *S=00000693 *s=EDFE0DD0 *W=EDFE0DD0
++	 */
++	lla	s6, fw_fdt_bin		/* source VMA */
++	lla	s7, _fw_fdt_start	/* destination */
++	lla	t0, fw_fdt_bin
++	lw	s9, 0(t0)		/* raw source magic word */
++	lla	t0, _fw_fdt_start
++	lw	s5, 0(t0)		/* raw staged magic word */
++	XIP_HEX	0x003D412A, s6		/* *A= fw_fdt_bin VMA */
++	XIP_HEX	0x003D422A, s7		/* *B= _fw_fdt_start DDR destination */
++	XIP_HEX	0x003D532A, s8		/* *S= computed fdt_totalsize */
++	XIP_HEX	0x003D732A, s9		/* *s= raw source first word */
++	XIP_HEX	0x003D572A, s5		/* *W= raw staged first word */
++	/*
++	 * Non-vacuous FDT-staging proof: the raw little-endian first word of the
++	 * staged DDR copy must equal the raw on-disk order of the DTB magic.
++	 * This proves both the uncached in-image FDT read and the DDR write.
++	 */
++	li	t0, 0xEDFE0DD0
++	bne	s5, t0, .Lxip_fdt_bad
++	XIP_MARK	0x0A462A	/* *F  embedded FDT staged to DDR, magic verified */
++	j	.Lxip_fdt_done
++.Lxip_fdt_bad:
++	XIP_MARK	0x0A662A	/* *f  embedded FDT staging FAILED */
++.Lxip_fdt_halt:
++	wfi
++	j	.Lxip_fdt_halt
++.Lxip_fdt_done:
++	/*
++	 * Relocation/GOT walk moved ahead of the AE350 cache enable, matching
++	 * the .data-copy discipline: it reads .rela.dyn from the XIP image, so
++	 * running it here uses the proven uncached in-image read path and
++	 * removes the last cache-enabled in-image read before sbi_init
++	 * (candidate C2). The loop is offset-only with load_offset = 0 and is
++	 * idempotent, so it is safe before the boot-hart lottery.
++	 */
++	li	t0, FW_TEXT_START	/* link start */
++	lla	t1, _fw_start		/* load start */
++	sub	t2, t1, t0		/* load offset */
++	lla	t0, __rela_dyn_start
++	lla	t1, __rela_dyn_end
++	beq	t0, t1, .Lxip_reloc_done
++.Lxip_reloc_loop:
++	REG_L	t5, __SIZEOF_LONG__(t0)	/* relocation info:type */
++	li	t3, R_RISCV_RELATIVE
++	bne	t5, t3, .Lxip_reloc_next
++	REG_L	t3, 0(t0)
++	REG_L	t5, (__SIZEOF_LONG__ * 2)(t0)	/* addend */
++	add	t5, t5, t2
++	add	t3, t3, t2
++	REG_S	t5, 0(t3)			/* store runtime addr in GOT */
++.Lxip_reloc_next:
++	addi	t0, t0, (__SIZEOF_LONG__ * 3)
++	blt	t0, t1, .Lxip_reloc_loop
++.Lxip_reloc_done:
++	XIP_MARK	0x0A522A	/* *R  relocation/GOT fixup done (pre-cache) */
++	/*
++	 * Post-relocation, pre-cache GOT readback: `_boot_lottery` is a .data
++	 * word (addend 0, not currently used) that the relocation walk may have
++	 * touched; its runtime value must remain 0. A corrupt walk would show
++	 * up here. `fence w,rw` orders the GOT stores ahead of the read.
++	 */
++	fence	w, rw
++	lla	t0, _boot_lottery
++	lw	t1, 0(t0)
++	bnez	t1, .Lxip_got_bad
++	XIP_MARK	0x0A472A	/* *G  post-relocation GOT readback OK */
++	j	.Lxip_got_done
++.Lxip_got_bad:
++	XIP_MARK	0x0A3F2A	/* *?  post-relocation GOT readback FAILED */
++.Lxip_got_halt:
++	wfi
++	j	.Lxip_got_halt
++.Lxip_got_done:
++#endif
++#endif
++#ifdef CONFIG_PLATFORM_GOWIN_AE350
++	/* Avoid branch-prediction stalls with virtual-memory workloads. */
++	csrci	0x7d0, 8	/* MMISC_CTL: disable BRPE. */
++	/* Initialize the AE350 caches before the atomic lottery. */
++	li	t0, 6		/* L1D write back and invalidate all. */
++	csrw	0x7cc, t0	/* MCCTL command. */
++	li	t0, 0
++	li	t1, 32768	/* 32 KiB L1I, 32-byte lines. */
++	li	t2, 24		/* L1I invalidate by index. */
++1:	csrw	0x7cb, t0	/* MCCTL address. */
++	csrw	0x7cc, t2
++	addi	t0, t0, 32
++	bltu	t0, t1, 1b
++	fence.i
++	csrsi	0x7ca, 3	/* MCACHE_CTL: enable L1I and L1D. */
++	csrsi	0x7d0, 4	/* MMISC_CTL: standard RISC-V compliance. */
++#endif
++#ifdef FW_XIP_SPLIT_RELOC
++	XIP_MARK	0x0A432A	/* *C  L1I/L1D cache enable completed */
++#endif
+ 	/* Find preferred boot HART id */
+ 	MOV_3R	s0, a0, s1, a1, s2, a2
+ 	call	fw_boot_hart
+@@ -60,10 +345,18 @@ _try_lottery:
+ 	lla	a6, _boot_lottery
+ 	li	a7, BOOT_LOTTERY_ACQUIRED
+ #if defined(__riscv_atomic) || defined(__riscv_zaamo)
++#ifdef CONFIG_PLATFORM_GOWIN_AE350
++	lw	zero, (a6)
++	fence	r, rw
++#endif
+ 	amoswap.w a6, a7, (a6)
+ 	bnez	a6, _wait_for_boot_hart
+ #elif defined(__riscv_zalrsc)
+ _sc_fail:
++#ifdef CONFIG_PLATFORM_GOWIN_AE350
++	lw	zero, (a6)
++	fence	r, rw
++#endif
+ 	lr.w	t0, (a6)
+ 	sc.w	t1, a7, (a6)
+ 	bnez	t1, _sc_fail
+@@ -71,7 +364,11 @@ _sc_fail:
+ #else
+ #error "need a or zalrsc"
+ #endif
++#ifdef FW_XIP_SPLIT_RELOC
++	XIP_MARK	0x0A4C2A	/* *L  boot lottery acquired (atomic path) */
++#endif
+ 
++#ifndef FW_XIP_SPLIT_RELOC
+ 	/* relocate the global table content */
+ 	li	t0, FW_TEXT_START	/* link start */
+ 	lla	t1, _fw_start		/* load start */
+@@ -93,11 +390,15 @@ _sc_fail:
+ 	addi	t0, t0, (__SIZEOF_LONG__ * 3)
+ 	blt	t0, t1, 2b
+ _relocate_done:
++#endif
+ 	/* At this point we are running from load address */
+ 
+ 	/* Reset all registers except ra, a0, a1, a2, a3 and a4 for boot HART */
+ 	li	ra, 0
+ 	call	_reset_regs
++#ifdef FW_XIP_SPLIT_RELOC
++	XIP_MARK	0x0A4A2A	/* *J  bootstrap registers cleared (post lottery) */
++#endif
+ 
+ 	/* Zero-out BSS */
+ 	lla	s4, _bss_start
+@@ -106,10 +407,16 @@ _bss_zero:
+ 	REG_S	zero, (s4)
+ 	add	s4, s4, __SIZEOF_POINTER__
+ 	blt	s4, s5, _bss_zero
++#ifdef FW_XIP_SPLIT_RELOC
++	XIP_MARK	0x0A4B2A	/* *K  DDR .bss zeroed */
++#endif
+ 
+ 	/* Setup temporary trap handler */
+ 	lla	s4, _start_hang
+ 	csrw	CSR_MTVEC, s4
++#ifdef FW_XIP_SPLIT_RELOC
++	XIP_MARK	0x0A4E2A	/* *N  temporary trap vector installed (pre CLEAR_MDT) */
++#endif
+ 
+ 	/*
+ 	 * While at this point, trap handling is rudimentary, if a trap happens,
+@@ -117,21 +424,35 @@ _bss_zero:
+ 	 * MDT to avoid generating a double trap and thus entering a
+ 	 * critical-error state.
+ 	 */
+-	CLEAR_MDT t0
++	CLEAR_MDT t0, FW_HAVE_MSTATUSH
++#ifdef FW_XIP_SPLIT_RELOC
++	XIP_MARK	0x0A512A	/* *Q  CLEAR_MDT completed (mstatush CSR access) */
++#endif
+ 
+ 	/* Setup temporary stack */
+ 	lla	s4, _fw_end
+ 	li	s5, (SBI_SCRATCH_SIZE * 2)
+ 	add	sp, s4, s5
++#ifdef FW_XIP_SPLIT_RELOC
++	XIP_MARK	0x0A552A	/* *U  temporary DDR stack installed */
++#endif
+ 
+ 	/* Allow main firmware to save info */
+ 	MOV_5R	s0, a0, s1, a1, s2, a2, s3, a3, s4, a4
+ 	call	fw_save_info
+ 	MOV_5R	a0, s0, a1, s1, a2, s2, a3, s3, a4, s4
++#ifdef FW_XIP_SPLIT_RELOC
++	XIP_MARK	0x0A562A	/* *V  fw_save_info returned */
++#endif
+ 
+ #ifdef FW_FDT_PATH
+ 	/* Override previous arg1 */
++#ifdef FW_XIP_SPLIT_RELOC
++	/* Pre-staged writable DDR copy (see the _start FDT block above). */
++	lla	a1, _fw_fdt_start
++#else
+ 	lla	a1, fw_fdt_bin
++#endif
+ #endif
+ 
+ 	/*
+@@ -140,10 +461,16 @@ _bss_zero:
+ 	 * firmware are parameters to this function.
+ 	 */
+ 	MOV_5R	s0, a0, s1, a1, s2, a2, s3, a3, s4, a4
++#ifdef FW_XIP_SPLIT_RELOC
++	XIP_MARK	0x0A582A	/* *X  entering fw_platform_init (a1 = staged FDT) */
++#endif
+ 	call	fw_platform_init
+ 	add	t0, a0, zero
+ 	MOV_5R	a0, s0, a1, s1, a2, s2, a3, s3, a4, s4
+ 	add	a1, t0, zero
++#ifdef FW_XIP_SPLIT_RELOC
++	XIP_MARK	0x0A4F2A	/* *O  fw_platform_init returned (FDT parsed) */
++#endif
+ 
+ 	/* Preload HART details
+ 	 * s7 -> HART Count
+@@ -167,7 +494,17 @@ _bss_zero:
+ 	mul	a5, s7, s8
+ 	add	tp, tp, a5
+ 	/* Setup heap base address */
++#ifdef FW_XIP_SPLIT
++	/*
++	 * The split image's writable firmware region is the DDR region based
++	 * at _fw_data_base, not the XIP code base _fw_start. OpenSBI's
++	 * scratch/heap/fw_* bookkeeping must describe that DDR region so the
++	 * fw_size / fw_rw_offset / fw_heap_offset values do not underflow.
++	 */
++	lla	s10, _fw_data_base
++#else
+ 	lla	s10, _fw_start
++#endif
+ 	sub	s10, tp, s10
+ 	add	tp, tp, s9
+ 	/* Keep a copy of tp */
+@@ -196,7 +533,11 @@ _scratch_init:
+ 
+ 	/* Initialize scratch space */
+ 	/* Store fw_start and fw_size in scratch space */
++#ifdef FW_XIP_SPLIT
++	lla	a4, _fw_data_base
++#else
+ 	lla	a4, _fw_start
++#endif
+ 	sub	a5, t3, a4
+ 	REG_S	a4, SBI_SCRATCH_FW_START_OFFSET(tp)
+ 	REG_S	a5, SBI_SCRATCH_FW_SIZE_OFFSET(tp)
+@@ -378,7 +719,7 @@ _skip_trap_handler_hyp:
+ 	csrw	CSR_MTVEC, a4
+ 
+ 	/* Clear MDT here again for all harts */
+-	CLEAR_MDT t0
++	CLEAR_MDT t0, FW_HAVE_MSTATUSH
+ 
+ 	/* Initialize SBI runtime */
+ 	csrr	a0, CSR_MSCRATCH
+@@ -393,6 +734,17 @@ _boot_lottery:
+ 	RISCV_PTR	0
+ _boot_status:
+ 	RISCV_PTR	0
++#ifdef FW_XIP_SPLIT_RELOC
++	/*
++	 * Build-time .data probe for the non-vacuous copy proof in _start. Its
++	 * flash LMA is in the high-.data XIP offset class (combined offset
++	 * 0x127000); the cached/uncached in-image read of that class is the
++	 * remaining unknown this diagnostic is meant to resolve.
++	 */
++	.globl _xip_data_probe
++_xip_data_probe:
++	.word	0x5A5AA5A5
++#endif
+ 
+ 	.section .entry, "ax", %progbits
+ 	.align 3
+@@ -425,9 +777,155 @@ _hartid_to_scratch:
+ 	.align 3
+ 	.globl _start_hang
+ _start_hang:
++#ifdef FW_XIP_SPLIT_RELOC
++	XIP_MARK	0x0A7A2A	/* *z  _start_hang reached (fault/terminal) */
++	/*
++	 * Decisive trap telemetry. In the *L..*O window mtvec is redirected
++	 * from the _xip_trap containment handler to _start_hang, so a trap there
++	 * would otherwise print only *z and mask mcause/mepc/mtval. Reproduce
++	 * the containment report here: *T, then mcause, mepc and mtval as
++	 * fixed-width hex. Each value is reloaded into a0, so no live register
++	 * is preserved or required and the report is stackless and t0-t5-only.
++	 */
++	XIP_MARK	0x0A542A	/* *T  trap / start-hang cause report follows */
++	XIP_MARK	0x0A632A	/* *c  mcause = */
++	csrr	a0, CSR_MCAUSE
++	call	_xip_puthex
++	XIP_MARK	0x0A652A	/* *e  mepc = */
++	csrr	a0, CSR_MEPC
++	call	_xip_puthex
++	XIP_MARK	0x0A742A	/* *t  mtval = */
++	csrr	a0, CSR_MTVAL
++	call	_xip_puthex
++	li	a0, 0x0000000A		/* end the report with a newline */
++	call	_xip_mark
++#endif
+ 	wfi
+ 	j	_start_hang
+ 
++#ifdef FW_XIP_SPLIT_RELOC
++/*
++ * Raw early-boot marker facility. All of these are stackless leaves that touch
++ * only the UART2 ns16550a register window at 0xF0300000..0xF0300037 and never
++ * read the device tree, .data, .rodata or any other memory. `_xip_uart_init`
++ * mirrors the register sequence the hardware-proven stage-0 loader uses.
++ */
++	.section .entry, "ax", %progbits
++	.align 3
++	.globl _xip_uart_init
++_xip_uart_init:
++	li	t0, 0xF0300024		/* IER: disable interrupts */
++	sw	zero, 0(t0)
++	li	t0, 0xF030002C		/* LCR: DLAB = 1 */
++	li	t1, 0x80
++	sw	t1, 0(t0)
++	li	t0, 0xF0300020		/* RBR/DLL: divisor 54 */
++	li	t1, 54
++	sw	t1, 0(t0)
++	li	t0, 0xF0300024		/* IER/DLM: divisor high byte */
++	sw	zero, 0(t0)
++	li	t0, 0xF030002C		/* LCR: 8N1, DLAB = 0 */
++	li	t1, 3
++	sw	t1, 0(t0)
++	li	t0, 0xF0300028		/* FCR: enable + clear FIFOs */
++	li	t1, 7
++	sw	t1, 0(t0)
++	ret
++
++	.align 3
++	.globl _xip_mark
++_xip_mark:
++	/*
++	 * a0 = up to four little-endian token bytes. Emit them (stopping at a
++	 * NUL within the word) through THR with the proven bounded THRE poll.
++	 * The THR address register is reloaded for every byte. Leaf; clobbers
++	 * t0-t5 only; preserves a0 and ra.
++	 */
++	mv	t0, a0
++	li	t5, 4
++.Lxip_mark_byte:
++	andi	t1, t0, 0xff
++	beqz	t1, .Lxip_mark_done
++	li	t2, 0xF0300034		/* LSR */
++	li	t3, 100000
++.Lxip_mark_poll:
++	lw	t4, 0(t2)
++	andi	t4, t4, 0x20		/* LSR.THRE */
++	bnez	t4, .Lxip_mark_put
++	addi	t3, t3, -1
++	bnez	t3, .Lxip_mark_poll
++	j	_xip_mark_timeout
++.Lxip_mark_put:
++	li	t2, 0xF0300020		/* THR (address reloaded every access) */
++	sw	t1, 0(t2)
++	srli	t0, t0, 8
++	addi	t5, t5, -1
++	bnez	t5, .Lxip_mark_byte
++.Lxip_mark_done:
++	ret
++
++	.align 3
++_xip_mark_timeout:
++	j	_xip_mark_timeout
++
++	.align 3
++	.globl _xip_puthex
++_xip_puthex:
++	/* a0 = value; emit eight lowercase hex digits. Leaf, stackless. */
++	mv	t0, a0
++	li	t1, 8
++.Lxip_hex_digit:
++	srli	t2, t0, 28
++	andi	t2, t2, 0xf
++	li	t3, 10
++	bltu	t2, t3, .Lxip_hex_dec
++	addi	t2, t2, 87		/* 'a' - 10 */
++	j	.Lxip_hex_emit
++.Lxip_hex_dec:
++	addi	t2, t2, 48		/* '0' */
++.Lxip_hex_emit:
++	li	t3, 0xF0300034		/* LSR */
++	li	t4, 100000
++.Lxip_hex_poll:
++	lw	t5, 0(t3)
++	andi	t5, t5, 0x20		/* LSR.THRE */
++	bnez	t5, .Lxip_hex_put
++	addi	t4, t4, -1
++	bnez	t4, .Lxip_hex_poll
++	j	_xip_mark_timeout
++.Lxip_hex_put:
++	li	t3, 0xF0300020		/* THR (address reloaded every access) */
++	sw	t2, 0(t3)
++	slli	t0, t0, 4
++	addi	t1, t1, -1
++	bnez	t1, .Lxip_hex_digit
++	ret
++
++	.align 3
++	.globl _xip_trap
++_xip_trap:
++	/*
++	 * Early containment trap handler: emit *T, then mcause and mepc as
++	 * fixed-width hex, then halt. It never returns and never touches the
++	 * stack, .data or the console, so it works before the .data copy.
++	 */
++	XIP_MARK	0x0A542A	/* *T  unexpected trap in OpenSBI early boot */
++	XIP_MARK	0x0A632A	/* *c  mcause = */
++	csrr	a0, CSR_MCAUSE
++	call	_xip_puthex
++	XIP_MARK	0x0A652A	/* *e  mepc = */
++	csrr	a0, CSR_MEPC
++	call	_xip_puthex
++	XIP_MARK	0x0A742A	/* *t  mtval = */
++	csrr	a0, CSR_MTVAL
++	call	_xip_puthex
++	li	a0, 0x0000000A		/* end the report with a newline */
++	call	_xip_mark
++.Lxip_trap_halt:
++	wfi
++	j	.Lxip_trap_halt
++#endif
++
+ 	.section .entry, "ax", %progbits
+ 	.align 3
+ 	.weak fw_platform_init
+@@ -632,7 +1130,7 @@ memcmp:
+ 	REG_S	t0, (SBI_TRAP_REGS_SIZE + SBI_TRAP_INFO_OFFSET(gva))(sp)
+ 
+ 	/* We are ready to take another trap, clear MDT */
+-	CLEAR_MDT t0
++	CLEAR_MDT t0, \have_mstatush
+ .endm
+ 
+ .macro	TRAP_SAVE_NMI_INFO
+@@ -650,7 +1148,7 @@ memcmp:
+ 	REG_S	zero, (SBI_TRAP_REGS_SIZE + SBI_TRAP_INFO_OFFSET(gva))(sp)
+ 
+ 	/* We are ready to take another trap, clear MDT */
+-	CLEAR_MDT t0
++	CLEAR_MDT t0, 0
+ .endm
+ 
+ .macro	TRAP_CALL_C_ROUTINE
+@@ -740,17 +1238,17 @@ memcmp:
+ _trap_handler:
+ 	TRAP_SAVE_AND_SETUP_SP_T0
+ 
+-	TRAP_SAVE_MEPC_MSTATUS 0
++	TRAP_SAVE_MEPC_MSTATUS FW_HAVE_MSTATUSH
+ 
+ 	TRAP_SAVE_GENERAL_REGS_EXCEPT_SP_T0
+ 
+-	TRAP_SAVE_INFO 0 0
++	TRAP_SAVE_INFO FW_HAVE_MSTATUSH 0
+ 
+ 	TRAP_CALL_C_ROUTINE
+ 
+ 	TRAP_RESTORE_GENERAL_REGS_EXCEPT_A0_T0
+ 
+-	TRAP_RESTORE_MEPC_MSTATUS 0
++	TRAP_RESTORE_MEPC_MSTATUS FW_HAVE_MSTATUSH
+ 
+ 	TRAP_RESTORE_A0_T0
+ 
+diff --git a/firmware/fw_jump.elf.ldS b/firmware/fw_jump.elf.ldS
+index d1e2ea8..e5e74ca 100644
+--- a/firmware/fw_jump.elf.ldS
++++ b/firmware/fw_jump.elf.ldS
+@@ -7,6 +7,13 @@
+  *   Anup Patel <anup.patel@wdc.com>
+  */
+ 
++#ifdef FW_XIP_SPLIT_RELOC
++/* Project-specific split XIP-code / DDR-data layout at a relocated XIP base. */
++#include "fw_xip_split_reloc.ldS"
++#elif defined(FW_XIP_SPLIT)
++/* Project-specific split XIP-code / DDR-data layout. */
++#include "fw_xip_split.ldS"
++#else
+ OUTPUT_ARCH(riscv)
+ ENTRY(_start)
+ 
+@@ -16,3 +23,4 @@ SECTIONS
+ 
+ 	PROVIDE(_fw_reloc_end = .);
+ }
++#endif
+diff --git a/include/sbi/riscv_atomic.h b/include/sbi/riscv_atomic.h
+index c5aa05e..9c284b3 100644
+--- a/include/sbi/riscv_atomic.h
++++ b/include/sbi/riscv_atomic.h
+@@ -10,6 +10,13 @@
+ #ifndef __RISCV_ATOMIC_H__
+ #define __RISCV_ATOMIC_H__
+ 
++/* AE350 atomics need the target cache line present before the operation. */
++#ifdef CONFIG_PLATFORM_GOWIN_AE350
++#define RISCV_ATOMIC_PRELOAD(addr) "lw zero, " addr "\n\tfence r, rw\n\t"
++#else
++#define RISCV_ATOMIC_PRELOAD(addr) ""
++#endif
++
+ typedef struct {
+ 	volatile long counter;
+ } atomic_t;
+diff --git a/lib/sbi/riscv_atomic.c b/lib/sbi/riscv_atomic.c
+index d9abe34..53e358f 100644
+--- a/lib/sbi/riscv_atomic.c
++++ b/lib/sbi/riscv_atomic.c
+@@ -34,7 +34,7 @@ long atomic_add_return(atomic_t *atom, long value)
+ #if defined(__riscv_atomic) || defined(__riscv_zaamo)
+ 	long ret;
+ #if __SIZEOF_LONG__ == 4
+-	__asm__ __volatile__("	amoadd.w.aqrl  %1, %2, %0"
++	__asm__ __volatile__(RISCV_ATOMIC_PRELOAD("%0") "	amoadd.w.aqrl  %1, %2, %0"
+ 			     : "+A"(atom->counter), "=r"(ret)
+ 			     : "r"(value)
+ 			     : "memory");
+@@ -84,7 +84,7 @@ long atomic_sub_return(atomic_t *atom, long value)
+ 		switch (size) {							\
+ 		case 4:								\
+ 			__asm__ __volatile__ (					\
+-				"	amoswap.w.aqrl %0, %2, %1\n"		\
++				RISCV_ATOMIC_PRELOAD("%1") "	amoswap.w.aqrl %0, %2, %1\n"		\
+ 				: "=r" (__ret), "+A" (*__ptr)			\
+ 				: "r" (__new)					\
+ 				: "memory");					\
+@@ -143,7 +143,54 @@ long atomic_sub_return(atomic_t *atom, long value)
+ 
+ long atomic_cmpxchg(atomic_t *atom, long oldval, long newval)
+ {
++#if defined(CONFIG_PLATFORM_GOWIN_AE350) && \
++    (defined(__riscv_atomic) || defined(__riscv_zaamo))
++	long prior;
++
++	/*
++	 * The A25 in this fabric is RV32 with the A extension, but its lr.w does
++	 * not return a trustworthy prior value on this design: the 2026-09-25
++	 * HSM handoff boot (job j-ulvjwt) read START_PENDING(2) with a plain lw
++	 * immediately before the compare-exchange, yet the preloaded lr.w
++	 * sequence reported the prior value as 0. The previous AE350 sequence
++	 * additionally returned the sc.w status instead of the prior value. Do
++	 * not consume lr.w/sc.w here.
++	 *
++	 * This platform boots a single hart: the embedded FDT declares one CPU
++	 * node (embedded FDT)
++	 * and the coldboot telemetry reports hartindex 0 in one root domain. On
++	 * a single hart a plain ordered load-compare-store is a correct
++	 * compare-exchange and uses only the proven cached lw/sw paths. It is
++	 * NOT valid on a multi-hart build: two harts could both observe oldval
++	 * and both store, so the HSM state/ticket machine and every spinlock
++	 * would race.
++	 *
++	 * Ordering (what the HSM handshake requires): sbi_hsm_hart_start()
++	 * writes *rscratch and reads init_count, then relies on this
++	 * compare-exchange as a release so other harts see those writes before
++	 * hdata->state becomes START_PENDING (lib/sbi/sbi_hsm.c:392-397);
++	 * hsm_start_ticket_acquire() and sbi_hsm_hart_wait() rely on it as an
++	 * acquire so later reads are not hoisted before the state load. The
++	 * leading fence rw,rw orders all prior accesses before the load/store
++	 * (release); the trailing fence rw,rw orders the load/store before all
++	 * later accesses (acquire). Together they are a full barrier, matching
++	 * the __sync_val_compare_and_swap() they replace.
++	 */
++	__asm__ __volatile__(
++		"	fence	rw, rw\n"	/* release: prior accesses before the store */
++		"	lw	%0, 0(%1)\n"	/* prior = atom->counter (proven load) */
++		"	bne	%0, %2, 1f\n"	/* no match: leave memory unchanged */
++		"	sw	%3, 0(%1)\n"	/* publish newval (proven store) */
++		"1:\n"
++		"	fence	rw, rw\n"	/* acquire: later accesses after the load */
++		: "=&r"(prior)
++		: "r"(&atom->counter), "r"(oldval), "r"(newval)
++		: "memory");
++
++	return prior;
++#else
+ 	return __sync_val_compare_and_swap(&atom->counter, oldval, newval);
++#endif
+ }
+ 
+ long atomic_xchg(atomic_t *atom, long newval)
+diff --git a/lib/sbi/riscv_locks.c b/lib/sbi/riscv_locks.c
+index e253b1b..7d055cf 100644
+--- a/lib/sbi/riscv_locks.c
++++ b/lib/sbi/riscv_locks.c
+@@ -5,6 +5,7 @@
+  * Copyright (c) 2021 Christoph Müllner <cmuellner@linux.com>
+  */
+ 
++#include <sbi/riscv_atomic.h>
+ #include <sbi/riscv_barrier.h>
+ #include <sbi/riscv_locks.h>
+ 
+@@ -27,7 +28,7 @@ bool spin_trylock(spinlock_t *lock)
+ 
+ 	__asm__ __volatile__(
+ 		/* Get the current lock counters. */
+-		"1:	lr.w.aq	%0, %3\n"
++		"1:" RISCV_ATOMIC_PRELOAD("%3") "	lr.w.aq	%0, %3\n"
+ 		"	slli	%2, %0, %6\n"
+ 		"	and	%2, %2, %5\n"
+ 		"	and	%1, %0, %5\n"
+@@ -54,9 +55,9 @@ void spin_lock(spinlock_t *lock)
+ 	__asm__ __volatile__(
+ 		/* Atomically increment the next ticket. */
+ #if defined(__riscv_atomic) || defined(__riscv_zaamo)
+-		"	amoadd.w.aqrl	%0, %4, %3\n"
++		RISCV_ATOMIC_PRELOAD("%3") "	amoadd.w.aqrl	%0, %4, %3\n"
+ #elif defined(__riscv_zalrsc)
+-		"3:	lr.w.aqrl	%0, %3\n"
++		"3:" RISCV_ATOMIC_PRELOAD("%3") "	lr.w.aqrl	%0, %3\n"
+ #if __riscv_xlen == 64
+ 		"	addw	%1, %0, %4\n"
+ #elif __riscv_xlen == 32
+diff --git a/lib/sbi/sbi_hsm.c b/lib/sbi/sbi_hsm.c
+index 0a355f9..45cb665 100644
+--- a/lib/sbi/sbi_hsm.c
++++ b/lib/sbi/sbi_hsm.c
+@@ -26,6 +26,36 @@
+ #include <sbi/sbi_timer.h>
+ #include <sbi/sbi_console.h>
+ 
++#ifdef FW_XIP_SPLIT_RELOC
++/*
++ * HSM handoff telemetry (two-stage XIP diagnostic build only).
++ *
++ * The coldboot HSM state machine writes SBI_HSM_STATE_START_PENDING(2) into the
++ * current hart's hdata->state and the S-mode handoff later compare-exchanges it
++ * against START_PENDING. A hardware boot on 2026-09-25 observed the finish path
++ * read STARTED(0) and abort with "invalid state [0]". These stackless raw UART2
++ * markers (firmware/fw_base.S _xip_mark/_xip_puthex) record, at the coldboot
++ * write and again immediately before the compare-exchange, the raw state word,
++ * the hdata and scratch pointers, the hart index and the expected value, so one
++ * boot discriminates a pointer/offset mismatch (H-A), an earlier state
++ * transition (H-B), an LR/SC read defect (H-C) or a DDR visibility fault (H-D).
++ * They are ordinary C calls, so the compiler keeps every live register balanced.
++ */
++extern void _xip_mark(unsigned long token);
++extern void _xip_puthex(unsigned long value);
++
++#define HSM_XIP_MARK(token) _xip_mark((unsigned long)(token))
++#define HSM_XIP_HEX(label, value)					\
++	do {								\
++		_xip_mark((unsigned long)(label));			\
++		_xip_puthex((unsigned long)(value));			\
++		_xip_mark(0x0000000AUL);				\
++	} while (0)
++#else
++#define HSM_XIP_MARK(token) do { } while (0)
++#define HSM_XIP_HEX(label, value) do { } while (0)
++#endif
++
+ #define __sbi_hsm_hart_change_state(hdata, oldstate, newstate)		\
+ ({									\
+ 	long state = atomic_cmpxchg(&(hdata)->state, oldstate, newstate); \
+@@ -145,6 +175,12 @@ void __noreturn sbi_hsm_hart_start_finish(struct sbi_scratch *scratch,
+ 	struct sbi_hsm_data *hdata = sbi_scratch_offset_ptr(scratch,
+ 							    hart_data_offset);
+ 
++	HSM_XIP_MARK(0x0A592AUL);		/* *Y  hsm_start_finish telemetry (pre-CAS) */
++	HSM_XIP_HEX(0x003D792AUL, (unsigned long)hdata);	/* *y= hdata ptr */
++	HSM_XIP_HEX(0x003D782AUL, (unsigned long)hdata->state.counter);	/* *x= raw state (plain read) */
++	HSM_XIP_HEX(0x003D322AUL, SBI_HSM_STATE_START_PENDING);	/* *2= expected value */
++	HSM_XIP_HEX(0x003D382AUL, (unsigned long)scratch);	/* *8= scratch ptr */
++
+ 	if (!__sbi_hsm_hart_change_state(hdata, SBI_HSM_STATE_START_PENDING,
+ 					 SBI_HSM_STATE_STARTED))
+ 		sbi_hart_hang();
+@@ -268,6 +304,19 @@ int sbi_hsm_init(struct sbi_scratch *scratch, bool cold_boot)
+ 				    SBI_HSM_STATE_START_PENDING :
+ 				    SBI_HSM_STATE_STOPPED);
+ 			ATOMIC_INIT(&hdata->start_ticket, 0);
++			if (i == current_hartindex()) {
++				HSM_XIP_MARK(0x0A612AUL);	/* *a  hsm_init telemetry */
++				HSM_XIP_HEX(0x003D622AUL,
++					    (unsigned long)hdata);		/* *b= hdata ptr */
++				HSM_XIP_HEX(0x003D6D2AUL,
++					    (unsigned long)hdata->state.counter);	/* *m= written state */
++				HSM_XIP_HEX(0x003D762AUL,
++					    (unsigned long)i);			/* *v= hartindex */
++				HSM_XIP_HEX(0x003D6F2AUL,
++					    (unsigned long)rscratch);		/* *o= scratch ptr */
++				HSM_XIP_HEX(0x003D682AUL,
++					    (unsigned long)hdata->state.counter);	/* *h= raw readback state */
++			}
+ 		}
+ 	} else {
+ 		sbi_hsm_hart_wait(scratch);
+diff --git a/lib/sbi/sbi_init.c b/lib/sbi/sbi_init.c
+index 658fe37..4c01dd1 100644
+--- a/lib/sbi/sbi_init.c
++++ b/lib/sbi/sbi_init.c
+@@ -36,6 +36,19 @@
+ #include <sbi/sbi_version.h>
+ #include <sbi/sbi_unit_test.h>
+ 
++#ifdef FW_XIP_SPLIT_RELOC
++/*
++ * Raw early-boot UART markers (two-stage XIP diagnostic build only). The
++ * implementation lives in firmware/fw_base.S and touches only the UART2 MMIO
++ * window; it does not use the console or the device tree. Guarded so the
++ * single-base opensbi_fwjump_xip image is byte-for-byte unchanged.
++ */
++extern void _xip_mark(unsigned long token);
++#define XIP_MARK(t) _xip_mark((unsigned long)(t))
++#else
++#define XIP_MARK(t) do { } while (0)
++#endif
++
+ #define BANNER                                              \
+ 	"   ____                    _____ ____ _____\n"     \
+ 	"  / __ \\                  / ____|  _ \\_   _|\n"  \
+@@ -229,6 +242,8 @@ static void __noreturn init_coldboot(struct sbi_scratch *scratch, u32 hartid)
+ 	unsigned long *count;
+ 	const struct sbi_platform *plat = sbi_platform_ptr(scratch);
+ 
++	XIP_MARK(0x0A712AUL);	/* *q  sbi_init coldboot entry */
++
+ 	/* Note: This has to be first thing in coldboot init sequence */
+ 	rc = sbi_scratch_init(scratch);
+ 	if (rc)
+@@ -238,11 +253,13 @@ static void __noreturn init_coldboot(struct sbi_scratch *scratch, u32 hartid)
+ 	rc = sbi_heap_init(scratch);
+ 	if (rc)
+ 		sbi_hart_hang();
++	XIP_MARK(0x0A752AUL);	/* *u  scratch + heap initialized (pre domain) */
+ 
+ 	/* Note: This has to be the third thing in coldboot init sequence */
+ 	rc = sbi_domain_init(scratch, hartid);
+ 	if (rc)
+ 		sbi_hart_hang();
++	XIP_MARK(0x0A672AUL);	/* *g  sbi_domain_init returned (FDT domains parsed) */
+ 
+ 	entry_count_offset = sbi_scratch_alloc_offset(__SIZEOF_POINTER__);
+ 	if (!entry_count_offset)
+@@ -270,6 +287,7 @@ static void __noreturn init_coldboot(struct sbi_scratch *scratch, u32 hartid)
+ 	rc = sbi_hart_init(scratch, true);
+ 	if (rc)
+ 		sbi_hart_hang();
++	XIP_MARK(0x0A772AUL);	/* *w  sbi_hart_init returned (isa extensions parsed) */
+ 
+ 	/*
+ 	 * Initialize stack guard via Zkr entropy source if Zkr is
+@@ -312,10 +330,12 @@ static void __noreturn init_coldboot(struct sbi_scratch *scratch, u32 hartid)
+ 	rc = sbi_timer_init(scratch, true);
+ 	if (rc)
+ 		sbi_hart_hang();
++	XIP_MARK(0x0A722AUL);	/* *r  sbi_timer_init returned (FDT timer parsed) */
+ 
+ 	rc = sbi_platform_early_init(plat, true);
+ 	if (rc)
+ 		sbi_hart_hang();
++	XIP_MARK(0x0A502AUL);	/* *P  platform early init / console registered */
+ 
+ 	rc = sbi_pmu_init(scratch, true);
+ 	if (rc) {
+@@ -374,6 +394,7 @@ static void __noreturn init_coldboot(struct sbi_scratch *scratch, u32 hartid)
+ 			   __func__, rc);
+ 		sbi_hart_hang();
+ 	}
++	XIP_MARK(0x0A4D2AUL);	/* *M  domains finalized */
+ 
+ 	/*
+ 	 * Note: Platform final initialization should be after finalizing
+@@ -441,6 +462,7 @@ static void __noreturn init_coldboot(struct sbi_scratch *scratch, u32 hartid)
+ 	count = sbi_scratch_offset_ptr(scratch, init_count_offset);
+ 	(*count)++;
+ 
++	XIP_MARK(0x0A482AUL);	/* *H  handoff to the next stage is imminent */
+ 	sbi_hsm_hart_start_finish(scratch, hartid);
+ }
+ 
+diff --git a/platform/generic/Kconfig b/platform/generic/Kconfig
+index d594b14..8354010 100644
+--- a/platform/generic/Kconfig
++++ b/platform/generic/Kconfig
+@@ -59,6 +59,13 @@ config PLATFORM_OPENHWGROUP_ARIANE
+ 	bool "OpenHWGroup Ariane support"
+ 	default n
+ 
++config PLATFORM_GOWIN_AE350
++	bool "Gowin AE350 support"
++	default n
++	help
++	  Initialize the caches and prime atomic accesses for the 32-bit
++	  Andes core integrated in Gowin FPGAs. Use only on this CPU.
++
+ config PLATFORM_RENESAS_RZFIVE
+ 	bool "Renesas RZ/Five support"
+ 	select ANDES_PMA
+diff --git a/platform/generic/objects.mk b/platform/generic/objects.mk
+index ca7fb8b..c62f019 100644
+--- a/platform/generic/objects.mk
++++ b/platform/generic/objects.mk
+@@ -20,6 +20,7 @@ platform-runcmd = qemu-system-riscv$(PLATFORM_RISCV_XLEN) -M virt -m 256M \
+ # Objects to build
+ platform-objs-y += platform.o
+ platform-objs-y += platform_override_modules.carray.o
++platform-objs-$(CONFIG_PLATFORM_GOWIN_AE350) += gowin/ae350_srst.o
+ 
+ # Blobs to build
+ FW_DYNAMIC=y
+diff --git a/platform/generic/platform.c b/platform/generic/platform.c
+index 1df0280..200ea32 100644
+--- a/platform/generic/platform.c
++++ b/platform/generic/platform.c
+@@ -17,6 +17,38 @@
+ #include <sbi/sbi_string.h>
+ #include <sbi/sbi_system.h>
+ #include <sbi/sbi_tlb.h>
++#ifdef CONFIG_PLATFORM_GOWIN_AE350
++void gowin_ae350_srst_init(void);
++#endif
++#ifdef FW_XIP_SPLIT
++#include <sbi/sbi_domain.h>
++
++/*
++ * The split XIP-code / DDR-data layout cannot be described by OpenSBI's
++ * contiguous fw_start..fw_rw_start..fw_end firmware region: the M-mode code
++ * is in SPI-Flash XIP at 0x80000000 while all writable state is in DDR at
++ * 0x0018xxxx. The linker exports the XIP footprint as
++ * _fw_xip_start/_fw_xip_end so the root domain can protect it explicitly as
++ * an M-mode read/execute firmware region, on top of the DDR M-mode region the
++ * startup records from _fw_data_base.
++ */
++extern char _fw_xip_start[];
++extern char _fw_xip_end[];
++#endif
++#ifdef FW_XIP_SPLIT_RELOC
++/*
++ * Raw early-boot UART markers (two-stage XIP diagnostic build only). The
++ * implementation lives in firmware/fw_base.S and touches only the UART2 MMIO
++ * window; it is stackless, cache-, console- and FDT-independent. These markers
++ * localise a silent hang inside the generic fw_platform_init() embedded-FDT
++ * parse, the first C code to run after the L1D/L1I enable. Guarded so the
++ * single-base opensbi_fwjump_xip image is byte-for-byte unchanged.
++ */
++extern void _xip_mark(unsigned long token);
++#define XIP_MARK(t) _xip_mark((unsigned long)(t))
++#else
++#define XIP_MARK(t) do { } while (0)
++#endif
+ #include <sbi_utils/cache/fdt_cmo_helper.h>
+ #include <sbi_utils/fdt/fdt_domain.h>
+ #include <sbi_utils/fdt/fdt_driver.h>
+@@ -150,15 +182,19 @@ unsigned long fw_platform_init(unsigned long arg0, unsigned long arg1,
+ 	unsigned long cbom_block_size = 0;
+ 	unsigned long tmp = 0;
+ 
++	XIP_MARK(0x0A692AUL);	/* *i  fw_platform_init entry (post L1D enable) */
++
+ 	root_offset = fdt_path_offset(fdt, "/");
+ 	if (root_offset < 0)
+ 		goto fail;
++	XIP_MARK(0x0A6A2AUL);	/* *j  fdt_path_offset("/") ok, override probes done */
+ 
+ 	fdt_driver_init_by_offset(fdt, root_offset, platform_override_modules);
+ 
+ 	model = fdt_getprop(fdt, root_offset, "model", &len);
+ 	if (model)
+ 		sbi_strncpy(platform.name, model, sizeof(platform.name) - 1);
++	XIP_MARK(0x0A6B2AUL);	/* *k  root model parsed (pre /cpus) */
+ 
+ 	cpus_offset = fdt_path_offset(fdt, "/cpus");
+ 	if (cpus_offset < 0)
+@@ -182,6 +218,7 @@ unsigned long fw_platform_init(unsigned long arg0, unsigned long arg1,
+ 			continue;
+ 		cbom_block_size = MAX(tmp, cbom_block_size);
+ 	}
++	XIP_MARK(0x0A6C2AUL);	/* *l  /cpus parsed (hart_count set) */
+ 
+ 	platform.hart_count = hart_count;
+ 	platform.heap_size = fw_platform_get_heap_size(fdt, hart_count);
+@@ -189,8 +226,10 @@ unsigned long fw_platform_init(unsigned long arg0, unsigned long arg1,
+ 	platform.cbom_block_size = cbom_block_size;
+ 
+ 	fw_platform_coldboot_harts_init(fdt);
++	XIP_MARK(0x0A6E2AUL);	/* *n  heap/imsic/coldboot-harts parsed */
+ 
+ 	/* Return original FDT pointer */
++	XIP_MARK(0x0A702AUL);	/* *p  fw_platform_init returning */
+ 	return arg1;
+ 
+ fail:
+@@ -229,6 +268,9 @@ int generic_early_init(bool cold_boot)
+ 			return rc;
+ 
+ 		fdt_driver_init_all(fdt, fdt_early_drivers);
++#ifdef CONFIG_PLATFORM_GOWIN_AE350
++		gowin_ae350_srst_init();
++#endif
+ 	}
+ 
+ 	return fdt_cmo_init(cold_boot);
+@@ -284,6 +326,36 @@ int generic_domains_init(void)
+ 	return 0;
+ }
+ 
++#ifdef FW_XIP_SPLIT
++static int gowin_ae350_split_domains_init(void)
++{
++	unsigned long xip_start = (unsigned long)_fw_xip_start;
++	unsigned long xip_size = (unsigned long)_fw_xip_end - xip_start;
++	unsigned long align = 0x1000;
++	int rc;
++
++	rc = generic_domains_init();
++	if (rc)
++		return rc;
++
++	/*
++	 * Add the XIP firmware image as one M-mode read/execute firmware
++	 * region. Round the alignment up to a power of two covering the image
++	 * so sbi_domain_root_add_memrange emits a single region instead of one
++	 * per 4 KiB page. The region covers only this firmware's XIP footprint,
++	 * leaving the rest of the XIP window (where a kernel may execute) in the
++	 * shared S/U region.
++	 */
++	while (align < xip_size)
++		align <<= 1;
++
++	return sbi_domain_root_add_memrange(xip_start, xip_size, align,
++				SBI_DOMAIN_MEMREGION_M_READABLE |
++				SBI_DOMAIN_MEMREGION_M_EXECUTABLE |
++				SBI_DOMAIN_MEMREGION_FW);
++}
++#endif
++
+ u64 generic_tlbr_flush_limit(void)
+ {
+ 	return SBI_PLATFORM_TLB_RANGE_FLUSH_LIMIT_DEFAULT;
+@@ -340,7 +412,11 @@ struct sbi_platform_operations generic_platform_ops = {
+ 	.early_init		= generic_early_init,
+ 	.final_init		= generic_final_init,
+ 	.extensions_init	= generic_extensions_init,
++#ifdef FW_XIP_SPLIT
++	.domains_init		= gowin_ae350_split_domains_init,
++#else
+ 	.domains_init		= generic_domains_init,
++#endif
+ 	.irqchip_init		= fdt_irqchip_init,
+ 	.pmu_init		= generic_pmu_init,
+ 	.pmu_xlate_to_mhpmevent = generic_pmu_xlate_to_mhpmevent,
+diff --git a/firmware/fw_xip_split.ldS b/firmware/fw_xip_split.ldS
+new file mode 100644
+index 0000000..7b9e490
+--- /dev/null
++++ b/firmware/fw_xip_split.ldS
+@@ -0,0 +1,255 @@
++/*
++ * SPDX-License-Identifier: BSD-2-Clause
++ *
++ * AE350 Gowin split XIP-code / DDR-data linker layout (standalone).
++ *
++ * Selected only when the firmware is preprocessed with -DFW_XIP_SPLIT (see
++ * fw_jump.elf.ldS). It is the project-specific replacement for the stock
++ * contiguous fw_base.ldS layout, used for the local static build and
++ * verification of fw_jump. It is not a general-purpose OpenSBI linker.
++ *
++ * The A25 instruction master decodes only 0x80000000..0x8FFFFFFF (SPI-Flash
++ * XIP), and a data access to that same high VMA does not reach writable memory
++ * (the stub/C4 fabric data read of the in-image table is the one proven
++ * read-only exception). Therefore:
++ *
++ *   * every executable/read-only section has VMA in the XIP window and LMA in
++ *     the Flash A software slot (0x00600000 + (VMA - 0x80000000));
++ *   * .data/.bss, the reserved handoff page tables and the OpenSBI
++ *     scratch/heap/stack region have VMA in DDR;
++ *   * .data additionally carries an LMA in the flash slot so the initial
++ *     image is present in the raw binary; the startup code copies it to its
++ *     DDR VMA before the first .data access (fw_base.S, FW_XIP_SPLIT block).
++ */
++
++OUTPUT_ARCH(riscv)
++ENTRY(_start)
++
++MEMORY
++{
++	XIP   (rx) : ORIGIN = 0x80000000, LENGTH = 0x00200000
++	FLASH (rx) : ORIGIN = 0x00600000, LENGTH = 0x00200000
++	DDR   (rw) : ORIGIN = 0x00180000, LENGTH = 0x3FE80000
++}
++
++SECTIONS
++{
++	. = 0x80000000;
++	/* Don't add any section between FW_TEXT_START and _fw_start */
++	PROVIDE(_fw_start = .);
++
++	. = ALIGN(0x1000); /* Need this to create proper sections */
++
++	.text :
++	{
++		PROVIDE(_text_start = .);
++		*(.entry)
++		*(.text)
++		*(.text.*)
++		. = ALIGN(8);
++		PROVIDE(_text_end = .);
++	} > XIP AT> FLASH
++
++	PROVIDE(_rodata_start = .);
++
++	.rodata : ALIGN(0x1000)
++	{
++		*(.srodata .srodata.*)
++		*(.rodata .rodata.*)
++		. = ALIGN(8);
++	} > XIP AT> FLASH
++
++	.dynsym :
++	{
++		*(.dynsym)
++		. = ALIGN(4);
++	} > XIP AT> FLASH
++
++	.dynstr :
++	{
++		*(.dynstr)
++		. = ALIGN(4);
++	} > XIP AT> FLASH
++
++	.hash :
++	{
++		*(.hash)
++		. = ALIGN(4);
++	} > XIP AT> FLASH
++
++	.gnu.hash :
++	{
++		*(.gnu.hash)
++		. = ALIGN(4);
++	} > XIP AT> FLASH
++
++	.gnu.version :
++	{
++		*(.gnu.version)
++		. = ALIGN(4);
++	} > XIP AT> FLASH
++
++	.gnu.version_r :
++	{
++		*(.gnu.version_r)
++		. = ALIGN(4);
++	} > XIP AT> FLASH
++
++	.rela.dyn : ALIGN(0x1000) {
++		PROVIDE(__rela_dyn_start = .);
++		*(.rela*)
++		PROVIDE(__rela_dyn_end = .);
++	} > XIP AT> FLASH
++
++	PROVIDE(_rodata_end = .);
++
++	/*
++	 * Zero-size XIP marker whose VMA is the PC-relative address at which the
++	 * .data initial image is XIP-visible. It must line up with LOADADDR(.data)
++	 * (asserted below); the startup code uses it as the copy source so no
++	 * absolute relocation is needed in the PIE image.
++	 */
++	.data_load_alias (NOLOAD) : ALIGN(0x1000)
++	{
++		PROVIDE(_data_load_start = .);
++	} > XIP
++
++	/*
++	 * Reserved handoff page-table region (kept at the proven C4/stub DDR
++	 * address). NOLOAD: it is populated by the loader / handoff code, not
++	 * by this image.
++	 */
++	. = 0x00180000;
++	.pagetables (NOLOAD) : ALIGN(0x1000)
++	{
++		PROVIDE(_page_table_base = .);
++		. += 0x2000;
++		PROVIDE(_page_table_end = .);
++	} > DDR
++
++	/*
++	 * All writable state is in DDR. The .data image is carried in the flash
++	 * slot (LMA) and copied to its DDR VMA by the startup code.
++	 */
++	. = 0x00182000;
++	.data : ALIGN(0x1000)
++	{
++		PROVIDE(_data_start = .);
++
++		*(.sdata)
++		*(.sdata.*)
++		*(.data)
++		*(.data.*)
++		*(.readmostly.data)
++		*(*.data)
++		*(.dynamic)
++		*(.got)
++		*(.got.plt)
++		. = ALIGN(8);
++
++		PROVIDE(_data_end = .);
++	} > DDR AT> FLASH
++
++	PROVIDE(_fw_rw_start = _data_start);
++
++	/*
++	 * Base of the writable DDR firmware region as OpenSBI must see it.
++	 * OpenSBI's fw_start/fw_size/fw_rw_offset/fw_heap_offset bookkeeping
++	 * assumes _fw_start.._fw_rw_start.._fw_end are one contiguous span, which
++	 * this split violates (the code is in XIP at 0x80000000, the writable
++	 * data is in DDR at 0x0018xxxx). The startup records this DDR base as
++	 * fw_start instead, so:
++	 *   fw_rw_offset  = _data_start - _fw_data_base  (0x2000, power of 2)
++	 *   fw_size       = runtime_end - _fw_data_base
++	 *   fw_heap_offset = (_fw_end + hart stacks) - _fw_data_base
++	 * The page-table reservation is the RO prefix and .data/.bss/scratch/heap
++	 * the RW span; both are M-only firmware regions, so under the A25's
++	 * legacy PMP the R/W distinction is a bookkeeping split, not a hardware
++	 * permission difference.
++	 */
++	PROVIDE(_fw_data_base = _page_table_base);
++
++	/*
++	 * XIP footprint of this firmware, exported for the platform domain hook
++	 * that adds it as an explicit M-mode read/execute firmware region.
++	 * _data_load_start is the XIP alias of the .data flash LMA; adding
++	 * SIZEOF(.data) covers the whole in-flash image, including the startup
++	 * copy source.
++	 */
++	PROVIDE(_fw_xip_start = _fw_start);
++	PROVIDE(_fw_xip_end = _data_load_start + SIZEOF(.data));
++
++	/* The XIP-addressable source of the .data initial image must be the alias
++	 * marker VMA; the flash LMA must agree with it.
++	 */
++	PROVIDE(_data_load_lma = LOADADDR(.data));
++
++	. = ALIGN(0x1000); /* Ensure next section is page aligned */
++
++	.bss :
++	{
++		PROVIDE(_bss_start = .);
++		*(.sbss)
++		*(.sbss.*)
++		*(.bss)
++		*(.bss.*)
++		*(COMMON)
++		. = ALIGN(8);
++		PROVIDE(_bss_end = .);
++	} > DDR
++
++	/*
++	 * OpenSBI scratch, per-hart stacks and heap region. _fw_end is the base
++	 * OpenSBI computes its scratch/stack/heap placement from.
++	 */
++	.scratch (NOLOAD) : ALIGN(0x1000)
++	{
++		PROVIDE(_fw_end = .);
++		. += 0x20000;
++		PROVIDE(_scratch_end = .);
++	} > DDR
++
++	/*
++	 * Writable DDR staging area for the embedded device tree. With
++	 * FW_FDT_PATH the DTB bytes live in the XIP read-only image; the generic
++	 * platform packs and fixups the FDT in place, so fw_base.S must relocate a
++	 * copy to FW_JUMP_FDT_ADDR (this region). It is placed immediately after
++	 * the .scratch reservation, outside the M-only firmware span, so it stays
++	 * in the S/U-shared part of the root domain, and well below the observer
++	 * window. 0x4000 covers the DTB plus the CONFIG_PLATFORM_GENERIC_FDT_EMPTY_SPACE
++	 * (4 KiB) that fdt_open_into adds. The address is the DDR region cursor
++	 * after .scratch, so it is deterministic (0x001A4000) and asserted below.
++	 */
++	.fw_fdt (NOLOAD) : ALIGN(0x1000)
++	{
++		_fw_fdt_start = .;
++		. += 0x4000;
++		_fw_fdt_end = .;
++	} > DDR
++
++	PROVIDE(_fw_reloc_end = .);
++
++	ASSERT(_fw_start == 0x80000000, "firmware start is not the XIP base")
++	ASSERT(ADDR(.text) >= 0x80000000 && ADDR(.text) < 0x90000000, "text VMA is outside XIP")
++	ASSERT(ADDR(.rodata) >= 0x80000000 && ADDR(.rodata) < 0x90000000, "rodata VMA is outside XIP")
++	ASSERT(_rodata_end <= 0x80200000, "read-only image leaves the 2 MiB flash slot")
++	ASSERT(LOADADDR(.text) == 0x00600000, "text LMA is not the flash slot base")
++	ASSERT(LOADADDR(.data) >= 0x00600000 && (LOADADDR(.data) + SIZEOF(.data)) <= 0x00800000, ".data LMA is outside the flash slot")
++	ASSERT(_data_load_start >= 0x80000000 && _data_load_start < 0x90000000, ".data load alias is outside XIP")
++	ASSERT(LOADADDR(.data) == (0x00600000 + (_data_load_start - 0x80000000)), ".data LMA does not match its XIP alias")
++	ASSERT(ADDR(.data) >= 0x00080000 && ADDR(.data) < 0x40000000, ".data VMA is not in DDR")
++	ASSERT(_page_table_base == 0x00180000, "handoff page-table region is not at DDR 0x00180000")
++	ASSERT(ADDR(.bss) >= 0x00080000 && ADDR(.bss) < 0x40000000, ".bss VMA is not in DDR")
++	ASSERT(_fw_end >= 0x00080000 && _fw_end < 0x40000000, "scratch base is not in DDR")
++	ASSERT(ADDR(.scratch) + SIZEOF(.scratch) < 0x04000000, "scratch region enters the observer window 0x04000000")
++	ASSERT(_fw_data_base == _page_table_base, "writable firmware base is not the page-table reservation")
++	ASSERT(_fw_data_base % 0x1000 == 0, "writable firmware base is not page aligned")
++	ASSERT((_data_start - _fw_data_base) > 0, "split RW offset underflows")
++	ASSERT(((_data_start - _fw_data_base) & ((_data_start - _fw_data_base) - 1)) == 0, "split RW offset is not a power of 2")
++	ASSERT(_fw_xip_start == 0x80000000, "XIP firmware start is not the XIP base")
++	ASSERT(_fw_xip_end > _fw_xip_start && _fw_xip_end <= 0x80200000, "XIP firmware end is outside the 2 MiB slot")
++	ASSERT(_fw_fdt_start == 0x001A4000, "FDT staging base is not the FW_JUMP_FDT_ADDR")
++	ASSERT(_fw_fdt_start >= ADDR(.scratch) + SIZEOF(.scratch), "FDT staging region overlaps the scratch reservation")
++	ASSERT(_fw_fdt_start >= 0x00080000 && _fw_fdt_end <= 0x04000000, "FDT staging region is outside writable DDR or enters the observer window")
++	ASSERT((_fw_fdt_end - _fw_fdt_start) >= 0x2000, "FDT staging region is too small for a DTB plus empty space")
++}
+diff --git a/firmware/fw_xip_split_reloc.ldS b/firmware/fw_xip_split_reloc.ldS
+new file mode 100644
+index 0000000..d743d11
+--- /dev/null
++++ b/firmware/fw_xip_split_reloc.ldS
+@@ -0,0 +1,212 @@
++/*
++ * SPDX-License-Identifier: BSD-2-Clause
++ *
++ * AE350 Gowin split XIP-code / DDR-data linker layout, relocatable XIP base.
++ *
++ * Selected only when the firmware is preprocessed with -DFW_XIP_SPLIT_RELOC.
++ * It is the project-specific replacement for fw_xip_split.ldS used by the
++ * two-stage XIP boot. The stage-0
++ * loader owns VMA 0x80000000, so OpenSBI must link at a different XIP VMA:
++ *
++ *   FW_TEXT_START   = the OpenSBI XIP VMA (e.g. 0x80100000)
++ *   flash LMA base  = FW_TEXT_START - 0x7FA00000   (e.g. 0x00700000)
++ *
++ * The XIP alias 0x7FA00000 = 0x80000000 - 0x00600000 is the fixed mapping the
++ * boot ROM applies to Flash A in the reviewed free slot 0x00600000..0x007FFFFF
++ * (flash offset F is visible at VMA F + 0x7FA00000). The DDR writable layout is
++ * unchanged from fw_xip_split.ldS so the OpenSBI firmware/DDR geometry, the
++ * page-table reservation and the FDT staging address stay at their proven
++ * values.
++ *
++ * Constraints preserved:
++ *   * every executable/read-only section has VMA in the XIP window and LMA in
++ *     the 2 MiB Flash A slot;
++ *   * every writable section has VMA in DDR; .data carries a flash LMA and is
++ *     copied to DDR by the fw_base.S FW_XIP_SPLIT startup block;
++ *   * _fw_start == FW_TEXT_START, so fw_base.S's load_offset is zero.
++ */
++
++OUTPUT_ARCH(riscv)
++ENTRY(_start)
++
++#ifndef FW_XIP_ALIAS
++#define FW_XIP_ALIAS 0x7FA00000
++#endif
++
++MEMORY
++{
++	XIP   (rx) : ORIGIN = FW_TEXT_START, LENGTH = 0x00100000
++	FLASH (rx) : ORIGIN = FW_TEXT_START - FW_XIP_ALIAS, LENGTH = 0x00100000
++	DDR   (rw) : ORIGIN = 0x00180000, LENGTH = 0x3FE80000
++}
++
++SECTIONS
++{
++	. = FW_TEXT_START;
++	/* Don't add any section between FW_TEXT_START and _fw_start */
++	PROVIDE(_fw_start = .);
++
++	. = ALIGN(0x1000); /* Need this to create proper sections */
++
++	.text :
++	{
++		PROVIDE(_text_start = .);
++		*(.entry)
++		*(.text)
++		*(.text.*)
++		. = ALIGN(8);
++		PROVIDE(_text_end = .);
++	} > XIP AT> FLASH
++
++	PROVIDE(_rodata_start = .);
++
++	.rodata : ALIGN(0x1000)
++	{
++		*(.srodata .srodata.*)
++		*(.rodata .rodata.*)
++		. = ALIGN(8);
++	} > XIP AT> FLASH
++
++	.dynsym :
++	{
++		*(.dynsym)
++		. = ALIGN(4);
++	} > XIP AT> FLASH
++
++	.dynstr :
++	{
++		*(.dynstr)
++		. = ALIGN(4);
++	} > XIP AT> FLASH
++
++	.hash :
++	{
++		*(.hash)
++		. = ALIGN(4);
++	} > XIP AT> FLASH
++
++	.gnu.hash :
++	{
++		*(.gnu.hash)
++		. = ALIGN(4);
++	} > XIP AT> FLASH
++
++	.gnu.version :
++	{
++		*(.gnu.version)
++		. = ALIGN(4);
++	} > XIP AT> FLASH
++
++	.gnu.version_r :
++	{
++		*(.gnu.version_r)
++		. = ALIGN(4);
++	} > XIP AT> FLASH
++
++	.rela.dyn : ALIGN(0x1000) {
++		PROVIDE(__rela_dyn_start = .);
++		*(.rela*)
++		PROVIDE(__rela_dyn_end = .);
++	} > XIP AT> FLASH
++
++	PROVIDE(_rodata_end = .);
++
++	/*
++	 * Zero-size XIP marker whose VMA is the address at which the .data
++	 * initial image is XIP-visible. Must line up with LOADADDR(.data).
++	 */
++	.data_load_alias (NOLOAD) : ALIGN(0x1000)
++	{
++		PROVIDE(_data_load_start = .);
++	} > XIP
++
++	/* Reserved handoff page-table region (proven DDR address). */
++	. = 0x00180000;
++	.pagetables (NOLOAD) : ALIGN(0x1000)
++	{
++		PROVIDE(_page_table_base = .);
++		. += 0x2000;
++		PROVIDE(_page_table_end = .);
++	} > DDR
++
++	/* All writable state is in DDR; .data is carried in the flash slot. */
++	. = 0x00182000;
++	.data : ALIGN(0x1000)
++	{
++		PROVIDE(_data_start = .);
++
++		*(.sdata)
++		*(.sdata.*)
++		*(.data)
++		*(.data.*)
++		*(.readmostly.data)
++		*(*.data)
++		*(.dynamic)
++		*(.got)
++		*(.got.plt)
++		. = ALIGN(8);
++
++		PROVIDE(_data_end = .);
++	} > DDR AT> FLASH
++
++	PROVIDE(_fw_rw_start = _data_start);
++	PROVIDE(_fw_data_base = _page_table_base);
++	PROVIDE(_fw_xip_start = _fw_start);
++	PROVIDE(_fw_xip_end = _data_load_start + SIZEOF(.data));
++	PROVIDE(_data_load_lma = LOADADDR(.data));
++
++	. = ALIGN(0x1000); /* Ensure next section is page aligned */
++
++	.bss :
++	{
++		PROVIDE(_bss_start = .);
++		*(.sbss)
++		*(.sbss.*)
++		*(.bss)
++		*(.bss.*)
++		*(COMMON)
++		. = ALIGN(8);
++		PROVIDE(_bss_end = .);
++	} > DDR
++
++	.scratch (NOLOAD) : ALIGN(0x1000)
++	{
++		PROVIDE(_fw_end = .);
++		. += 0x20000;
++		PROVIDE(_scratch_end = .);
++	} > DDR
++
++	.fw_fdt (NOLOAD) : ALIGN(0x1000)
++	{
++		_fw_fdt_start = .;
++		. += 0x4000;
++		_fw_fdt_end = .;
++	} > DDR
++
++	PROVIDE(_fw_reloc_end = .);
++
++	/* The XIP VMA must be the requested base and stay in the 2 MiB slot. */
++	ASSERT(_fw_start == FW_TEXT_START, "firmware start is not FW_TEXT_START")
++	ASSERT(ADDR(.text) >= FW_TEXT_START && ADDR(.text) < FW_TEXT_START + 0x10000000, "text VMA is outside XIP")
++	ASSERT(ADDR(.rodata) >= FW_TEXT_START && ADDR(.rodata) < FW_TEXT_START + 0x10000000, "rodata VMA is outside XIP")
++	ASSERT(_rodata_end <= 0x80200000, "read-only image leaves the 2 MiB flash slot")
++	ASSERT(LOADADDR(.text) == FW_TEXT_START - FW_XIP_ALIAS, "text LMA is not the relocated flash slot base")
++	ASSERT(LOADADDR(.data) >= FW_TEXT_START - FW_XIP_ALIAS && (LOADADDR(.data) + SIZEOF(.data)) <= 0x00800000, ".data LMA is outside the flash slot")
++	ASSERT(_data_load_start >= FW_TEXT_START && _data_load_start < FW_TEXT_START + 0x10000000, ".data load alias is outside XIP")
++	ASSERT(LOADADDR(.data) == ((FW_TEXT_START - FW_XIP_ALIAS) + (_data_load_start - FW_TEXT_START)), ".data LMA does not match its XIP alias")
++	ASSERT(ADDR(.data) >= 0x00080000 && ADDR(.data) < 0x40000000, ".data VMA is not in DDR")
++	ASSERT(_page_table_base == 0x00180000, "handoff page-table region is not at DDR 0x00180000")
++	ASSERT(ADDR(.bss) >= 0x00080000 && ADDR(.bss) < 0x40000000, ".bss VMA is not in DDR")
++	ASSERT(_fw_end >= 0x00080000 && _fw_end < 0x40000000, "scratch base is not in DDR")
++	ASSERT(ADDR(.scratch) + SIZEOF(.scratch) < 0x04000000, "scratch region enters the observer window 0x04000000")
++	ASSERT(_fw_data_base == _page_table_base, "writable firmware base is not the page-table reservation")
++	ASSERT(_fw_data_base % 0x1000 == 0, "writable firmware base is not page aligned")
++	ASSERT((_data_start - _fw_data_base) > 0, "split RW offset underflows")
++	ASSERT(((_data_start - _fw_data_base) & ((_data_start - _fw_data_base) - 1)) == 0, "split RW offset is not a power of 2")
++	ASSERT(_fw_xip_start == FW_TEXT_START, "XIP firmware start is not FW_TEXT_START")
++	ASSERT(_fw_xip_end > _fw_xip_start && _fw_xip_end <= 0x80200000, "XIP firmware end is outside the 2 MiB slot")
++	ASSERT(_fw_fdt_start == 0x001A4000, "FDT staging base is not the FW_JUMP_FDT_ADDR")
++	ASSERT(_fw_fdt_start >= ADDR(.scratch) + SIZEOF(.scratch), "FDT staging region overlaps the scratch reservation")
++	ASSERT(_fw_fdt_start >= 0x00080000 && _fw_fdt_end <= 0x04000000, "FDT staging region is outside writable DDR or enters the observer window")
++	ASSERT((_fw_fdt_end - _fw_fdt_start) >= 0x2000, "FDT staging region is too small for a DTB plus empty space")
++}
+diff --git a/platform/generic/configs/gowin_ae350_defconfig b/platform/generic/configs/gowin_ae350_defconfig
+new file mode 100644
+index 0000000..1b777cd
+--- /dev/null
++++ b/platform/generic/configs/gowin_ae350_defconfig
+@@ -0,0 +1,9 @@
++CONFIG_PLATFORM_GOWIN_AE350=y
++CONFIG_FDT_IRQCHIP=y
++CONFIG_FDT_IRQCHIP_PLIC=y
++CONFIG_FDT_SERIAL=y
++CONFIG_FDT_SERIAL_UART8250=y
++CONFIG_FDT_TIMER=y
++CONFIG_FDT_TIMER_PLMT=y
++CONFIG_FDT_IPI=y
++CONFIG_FDT_IPI_PLICSW=y
+diff --git a/platform/generic/gowin/ae350_srst.c b/platform/generic/gowin/ae350_srst.c
+new file mode 100644
+index 0000000..9ae841b
+--- /dev/null
++++ b/platform/generic/gowin/ae350_srst.c
+@@ -0,0 +1,69 @@
++/*
++ * SPDX-License-Identifier: BSD-2-Clause
++ */
++
++#include <sbi/riscv_io.h>
++#include <sbi/sbi_ecall_interface.h>
++#include <sbi/sbi_hart.h>
++#include <sbi/sbi_console.h>
++#include <sbi/sbi_system.h>
++
++#define AE350_SMU_BASE			0xF0100000UL
++#define AE350_SMU_SYSTEMVER		0x000
++#define AE350_SMU_SMUCR			0x014
++#define AE350_SMU_HART0_RESET_VECTOR	0x050
++
++#define AE350_SMU_ID			0x414535
++#define AE350_SMUCR_SW_RESET		0x3C
++#define AE350_SMU_RESET_VECTOR		0x80000000UL
++
++static inline void ae350_smu_fence(void)
++{
++#ifdef __riscv
++	__asm__ __volatile__("fence iorw, iorw" ::: "memory");
++#endif
++}
++
++static int ae350_smu_srst_check(u32 type, u32 reason)
++{
++	(void)reason;
++
++	if (type == SBI_SRST_RESET_TYPE_COLD_REBOOT ||
++	    type == SBI_SRST_RESET_TYPE_WARM_REBOOT)
++		return 1;
++
++	return 0;
++}
++
++static void ae350_smu_srst(u32 type, u32 reason)
++{
++	(void)type;
++	(void)reason;
++
++	writel((u32)AE350_SMU_RESET_VECTOR,
++	       (volatile void *)(AE350_SMU_BASE + AE350_SMU_HART0_RESET_VECTOR));
++	writel(AE350_SMUCR_SW_RESET,
++	       (volatile void *)(AE350_SMU_BASE + AE350_SMU_SMUCR));
++	ae350_smu_fence();
++
++	sbi_hart_hang();
++}
++
++static struct sbi_system_reset_device ae350_smu_reset = {
++	.name			= "ae350-smu",
++	.system_reset_check	= ae350_smu_srst_check,
++	.system_reset		= ae350_smu_srst,
++};
++
++void gowin_ae350_srst_init(void)
++{
++	u32 id = readl((volatile void *)(AE350_SMU_BASE + AE350_SMU_SYSTEMVER));
++
++	if ((id >> 8) != AE350_SMU_ID) {
++		sbi_printf("AE350 SMU: unexpected SYSTEMVER 0x%08x, srst disabled\n",
++			   id);
++		return;
++	}
++
++	sbi_system_reset_add_device(&ae350_smu_reset);
++}

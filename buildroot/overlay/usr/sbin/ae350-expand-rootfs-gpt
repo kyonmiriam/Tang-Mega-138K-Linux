@@ -1,0 +1,1226 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Author: Rosemary_HSN
+# AE350 GPT rootfs auto-expand
+#
+# Layout supported: GPT with exactly two partitions:
+#   p1 = EFI System Partition (fixed GPT type GUID C12A7328-F81F-11D2-BA4B-00A0C93EC93B)
+#   p2 = Linux filesystem  (fixed GPT type GUID 0FC63DAF-8483-4772-8E79-3D69D8477DE4)
+# p2 is the mounted ext4 root (root=/dev/mmcblk0p2 on the board).
+#
+# The script validates the protective MBR, the primary and backup GPT headers,
+# both partition entry arrays (CRC32), the fixed p1/p2 type GUIDs, the
+# primary/backup location invariant, and the absence of any other partition
+# entry before it writes anything. It then grows p2 to the last usable LBA
+# (disk_sectors - 34), makes the p2 size even, relocates the backup GPT to the
+# physical card end when a smaller GPT image was written to a larger card, and
+# preserves p1, the disk GUID, the partition GUIDs and the partition names.
+#
+# Runtime dependencies:
+#   - util-linux sfdisk/fdisk/blockdev (target validation used sfdisk 2.40.2)
+#   - static partx and resize2fs under /usr/lib/ae350-expand/bin/
+#   - flock (util-linux or BusyBox)
+#   - CRC32 via BusyBox crc32, or the gzip trailer fallback
+# No sgdisk is required.
+#
+# Safety: root-only in production, GPT-only, ext4-on-p2 only, no shrink, no
+# mkfs, no data copy, no MBR editing, p1 content and its partition entry are preserved, the old GPT areas
+# are backed up before the table write, and every validation failure exits
+# before any write.
+#
+# Online path: sfdisk table write -> partx -u -> verify the kernel p2 size ->
+# resize2fs. If partx cannot update the live kernel table, write a
+# reboot-pending marker and exit 10. The S21 wrapper may reboot once; the next
+# boot resumes at resize2fs without a second table write.
+#
+# Usage:
+#   ae350-expand-rootfs-gpt [--dry-run] [--force] [--no-reboot]
+#                           [--disk DEV] [--partition DEV] [--root-mount DIR]
+#                           [--state-dir DIR] [--log FILE] [--tool-dir DIR]
+#                           [--auto] [--force-reboot-path]
+#
+# --auto              bounded automatic mode used by S21 (max 2 attempts)
+# --no-reboot         accepted for compatibility; this script never reboots;
+#                     exit 10 asks the caller/S21 wrapper to reboot
+# --force             ignore done/pending/attempt markers and re-verify
+# --force-reboot-path test seam: skip partx, require reboot-then-resize
+# --tool-dir DIR      prepend a directory to PATH (standalone tool staging)
+#
+# Exit codes: 0 success/no-op/skip, 1 failure, 10 reboot required.
+#
+# Offline test seams (unset in production):
+#   AE350_EXPAND_TEST_ALLOW_FILE=1
+#       allow --disk/--partition to be regular files (synthetic GPT tests)
+#   AE350_EXPAND_TEST_MOUNTS_FILE=FILE
+#       read the mount table from FILE instead of /proc/mounts
+#   AE350_EXPAND_TEST_KERNEL_PART_SECTORS=N
+#       report N as the kernel's view of the p2 size (partx/blockdev stub)
+#
+# The test seams do not relax any GPT validation or write-safety rule.
+
+set -u
+LC_ALL=C
+export LC_ALL
+
+STATE_DIR=/var/lib/ae350-expand
+LOG_FILE=/var/log/ae350-expand.log
+ROOT_MOUNT=/
+DISK=
+PART=
+AUTO=0
+DRY_RUN=0
+FORCE=0
+FORCE_REBOOT_PATH=0
+TOOL_DIR=
+EXIT_REBOOT=10
+
+EFI_ESP_GUID=28732ac11ff8d211ba4b00a0c93ec93b
+EFI_LINUX_GUID=af3dc60f838472478e793d69d8477de4
+EFI_ESP_TYPE_TEXT=c12a7328f81f11d2ba4b00a0c93ec93b
+EFI_LINUX_TYPE_TEXT=0fc63daf848347728e793d69d8477de4
+
+TEST_ALLOW_FILE=${AE350_EXPAND_TEST_ALLOW_FILE:-0}
+MOUNTS_FILE=${AE350_EXPAND_TEST_MOUNTS_FILE:-/proc/mounts}
+TEST_KERNEL_PART_SECTORS=${AE350_EXPAND_TEST_KERNEL_PART_SECTORS:-}
+
+usage() {
+	cat <<EOF
+Usage: $0 [options]
+
+  --dry-run             validate and print the plan; no writes
+  --auto                automatic one-shot mode (S21), max 2 attempts
+  --force               ignore done/pending/attempt markers and re-verify
+  --no-reboot           accepted for compatibility; the expander never
+                        reboots, exit 10 requests a caller/S21 reboot
+  --force-reboot-path   skip partx and use the reboot-then-resize path
+  --disk DEV            GPT disk (default: derived from the root partition)
+  --partition DEV       expected root partition (default: resolved root)
+  --root-mount DIR      mounted root filesystem (default: /)
+  --state-dir DIR       state directory (default: $STATE_DIR)
+  --log FILE            log file (default: $LOG_FILE)
+  --tool-dir DIR        prepend DIR to PATH (standalone tool staging)
+
+Recovery after the --auto cap: fix the cause, then run with --force (or
+remove the attempts marker) once. The state lock requires util-linux/BusyBox
+flock; a rootfs without flock fails closed.
+EOF
+}
+
+log() {
+	msg="$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || printf '0000-00-00T00:00:00Z') $*"
+	if [ "$DRY_RUN" -eq 1 ]; then
+		printf '%s\n' "$msg"
+		return 0
+	fi
+	logdir=${LOG_FILE%/*}
+	if [ -n "$logdir" ] && [ "$logdir" != "$LOG_FILE" ]; then
+		mkdir -p "$logdir" 2>/dev/null || true
+	fi
+	printf '%s\n' "$msg" >>"$LOG_FILE" 2>/dev/null || true
+	printf '%s\n' "$msg"
+}
+
+fail() {
+	log "FAILED: $*"
+	exit 1
+}
+
+skip() {
+	log "SKIP: $*"
+	exit 0
+}
+
+is_num() {
+	case "${1:-}" in
+	'' | *[!0-9]*) return 1 ;;
+	esac
+	return 0
+}
+
+le32_at() {
+	# $1 = file, $2 = byte offset; print the little-endian u32 as decimal
+	od -An -tu4 -j "$2" -N4 "$1" 2>/dev/null | tr -d ' \n'
+}
+
+le64_at() {
+	# $1 = file, $2 = byte offset; print the little-endian u64 as decimal
+	lo=$(le32_at "$1" "$2") || return 1
+	hi=$(le32_at "$1" $(( $2 + 4 ))) || return 1
+	is_num "$lo" && is_num "$hi" || return 1
+	printf '%s\n' $(( hi * 4294967296 + lo ))
+}
+
+le32_hex_at() {
+	# $1 = file, $2 = byte offset; print the little-endian u32 as 8 hex digits
+	h=$(od -An -tx1 -j "$2" -N4 "$1" 2>/dev/null | tr -d ' \n')
+	[ ${#h} -eq 8 ] || return 1
+	printf '%s\n' "$h" | sed 's/^\(..\)\(..\)\(..\)\(..\)$/\4\3\2\1/' | tr 'A-F' 'a-f'
+}
+
+bytes_hex() {
+	# $1 = file, $2 = byte offset, $3 = length
+	od -v -An -tx1 -j "$2" -N "$3" "$1" 2>/dev/null | tr -d ' \n' | tr 'A-F' 'a-f'
+}
+
+is_zero_hex() {
+	[ -z "$(printf '%s' "${1:-}" | sed 's/0//g')" ]
+}
+
+crc32_file() {
+	# Standard CRC32 (zlib polynomial) as used by GPT. BusyBox crc32 is the
+	# primary tool; the gzip trailer is the fallback for appliances without it.
+	if command -v crc32 >/dev/null 2>&1; then
+		if out=$(crc32 "$1" 2>/dev/null); then
+			set -- $out
+			[ $# -ge 1 ] || return 1
+			printf '%s\n' "$1" | tr 'A-F' 'a-f'
+			return 0
+		fi
+	fi
+	if command -v gzip >/dev/null 2>&1 && command -v od >/dev/null 2>&1; then
+		h=$(gzip -c "$1" 2>/dev/null | tail -c 8 | dd bs=1 count=4 2>/dev/null | od -An -tx1 | tr -d ' \n')
+		[ ${#h} -eq 8 ] || return 1
+		printf '%s\n' "$h" | sed 's/^\(..\)\(..\)\(..\)\(..\)$/\4\3\2\1/' | tr 'A-F' 'a-f'
+		return 0
+	fi
+	return 1
+}
+
+get_field() {
+	# $1 = one sfdisk -d partition line, $2 = key
+	printf '%s\n' "$1" | tr ',' '\n' |
+		sed -n "s/.*[[:space:]]$2=[[:space:]]*//p" | tr -d '[:space:]'
+}
+
+line_for() {
+	# $1 = sfdisk -d dump, $2 = partition number
+	printf '%s\n' "$1" | awk -v d="$DISK" -v n="$2" '
+		index($0, d) == 1 {
+			rest = substr($0, length(d) + 1)
+			if (rest ~ ("^p?" n "[[:space:]]*:")) {
+				print
+				exit
+			}
+		}'
+}
+
+partition_numbers() {
+	# $1 = sfdisk -d dump; print every partition number present.
+	pn_raw=$(printf '%s\n' "$1" | awk -v d="$DISK" '
+		index($0, d) == 1 {
+			rest = substr($0, length(d) + 1)
+			if (match(rest, /^p?[0-9]+[[:space:]]*:/)) {
+				n = substr(rest, RSTART, RLENGTH)
+				gsub(/[^0-9]/, "", n)
+				print n
+			}
+		}') || return 1
+	[ -n "$pn_raw" ] || return 1
+	pn_sorted=$(printf '%s\n' "$pn_raw" | sort -n -u) || return 1
+	[ -n "$pn_sorted" ] || return 1
+	printf '%s\n' "$pn_sorted"
+}
+
+norm_gpt_type() {
+	printf '%s' "${1:-}" | tr 'A-F' 'a-f' | tr -d '-'
+}
+
+kernel_part_sectors() {
+	if [ -n "$TEST_KERNEL_PART_SECTORS" ]; then
+		case "$TEST_KERNEL_PART_SECTORS" in
+		'' | *[!0-9]*) printf '0\n' ;;
+		*) printf '%s\n' "$TEST_KERNEL_PART_SECTORS" ;;
+		esac
+		return 0
+	fi
+	blockdev --getsz "$PART" 2>/dev/null || printf '0\n'
+}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--auto) AUTO=1 ;;
+	--dry-run) DRY_RUN=1 ;;
+	--force) FORCE=1 ;;
+	--no-reboot) : ;;
+	--force-reboot-path) FORCE_REBOOT_PATH=1 ;;
+	--disk)
+		shift
+		[ $# -gt 0 ] || fail "--disk needs a value"
+		DISK=$1
+		;;
+	--partition)
+		shift
+		[ $# -gt 0 ] || fail "--partition needs a value"
+		PART=$1
+		;;
+	--root-mount)
+		shift
+		[ $# -gt 0 ] || fail "--root-mount needs a value"
+		ROOT_MOUNT=$1
+		;;
+	--state-dir)
+		shift
+		[ $# -gt 0 ] || fail "--state-dir needs a value"
+		STATE_DIR=$1
+		;;
+	--log)
+		shift
+		[ $# -gt 0 ] || fail "--log needs a value"
+		LOG_FILE=$1
+		;;
+	--tool-dir)
+		shift
+		[ $# -gt 0 ] || fail "--tool-dir needs a value"
+		TOOL_DIR=$1
+		;;
+	-h | --help)
+		usage
+		exit 0
+		;;
+	*)
+		usage >&2
+		fail "unknown option: $1"
+		;;
+	esac
+	shift
+done
+
+[ "$(id -u 2>/dev/null)" = 0 ] || fail "must run as root"
+if [ -n "$TOOL_DIR" ]; then
+	PATH="$TOOL_DIR:$PATH"
+	export PATH
+fi
+
+# --- resolve the mounted root and the backing partition --------------------
+root_src=
+root_fstype=
+root_opts=
+while read -r src mnt fstype opts rest; do
+	if [ "$mnt" = "$ROOT_MOUNT" ]; then
+		root_src=$src
+		root_fstype=$fstype
+		root_opts=$opts
+		break
+	fi
+done <"$MOUNTS_FILE"
+
+if [ -z "$root_src" ]; then
+	if [ "$AUTO" -eq 1 ]; then
+		skip "no mount table entry for $ROOT_MOUNT"
+	fi
+	fail "no mount table entry for $ROOT_MOUNT"
+fi
+
+case "$root_src" in
+/dev/root | rootfs)
+	cmdline_root=$(sed -n 's/.*[[:space:]]root=\([^[:space:]]*\).*/\1/p' /proc/cmdline 2>/dev/null | head -n 1)
+	[ -n "$cmdline_root" ] || cmdline_root=$(sed -n 's/^root=\([^[:space:]]*\).*/\1/p' /proc/cmdline 2>/dev/null | head -n 1)
+	case "$cmdline_root" in
+	/dev/*) root_src=$cmdline_root ;;
+	'') : ;;
+	*) [ -e "/dev/$cmdline_root" ] && root_src=/dev/$cmdline_root ;;
+	esac
+	;;
+esac
+
+case "$root_src" in
+/dev/*) ;;
+*)
+	if [ "$TEST_ALLOW_FILE" = 1 ] && [ -f "$root_src" ]; then
+		:
+	elif [ "$AUTO" -eq 1 ]; then
+		skip "root source '$root_src' is not a /dev path"
+	else
+		fail "root source '$root_src' is not a /dev path"
+	fi
+	;;
+esac
+
+root_src=$(readlink -f "$root_src" 2>/dev/null || printf '%s' "$root_src")
+if [ ! -b "$root_src" ]; then
+	if [ "$TEST_ALLOW_FILE" = 1 ] && [ -f "$root_src" ]; then
+		:
+	elif [ "$AUTO" -eq 1 ]; then
+		skip "root source '$root_src' is not a block device"
+	else
+		fail "root source '$root_src' is not a block device"
+	fi
+fi
+
+if [ -n "$PART" ]; then
+	part_canon=$(readlink -f "$PART" 2>/dev/null || printf '%s' "$PART")
+	[ "$part_canon" = "$root_src" ] ||
+		fail "mounted root $root_src is not the requested partition $PART"
+else
+	PART=$root_src
+fi
+
+base=${PART##*/}
+case "$base" in
+*'.p'[0-9]*)
+	num=${base##*.p}
+	diskbase=${base%.p$num}
+	;;
+*'p'[0-9]*)
+	num=${base##*p}
+	diskbase=${base%p$num}
+	;;
+*[0-9])
+	num=${base##*[!0-9]}
+	diskbase=${base%$num}
+	;;
+*)
+	fail "cannot derive a partition number from $PART"
+	;;
+esac
+is_num "$num" || fail "cannot derive a partition number from $PART"
+[ "$num" = 2 ] || fail "root partition $PART is not GPT partition 2"
+
+sysfs_part=/sys/class/block/$base/partition
+if [ -r "$sysfs_part" ]; then
+	[ "$(cat "$sysfs_part" 2>/dev/null)" = 2 ] ||
+		fail "sysfs reports $base is not partition 2"
+fi
+
+sysfs_real=$(readlink -f "/sys/class/block/$base" 2>/dev/null || printf '')
+if [ -n "$sysfs_real" ] && [ -e "$sysfs_real" ]; then
+	sysfs_disk=${sysfs_real%/*}
+	expected_disk=/dev/${sysfs_disk##*/}
+else
+	case "$part_canon" in
+	*".p$num") expected_disk=${part_canon%.p$num} ;;
+	*)
+		expected_disk=${part_canon%p$num}
+		[ "$expected_disk" != "$part_canon" ] || expected_disk=${part_canon%$num}
+		;;
+	esac
+fi
+expected_disk=$(readlink -f "$expected_disk" 2>/dev/null || printf '%s' "$expected_disk")
+if [ -z "$DISK" ]; then
+	DISK=$expected_disk
+else
+	disk_arg=$DISK
+	DISK=$(readlink -f "$DISK" 2>/dev/null || printf '%s' "$DISK")
+	[ "$DISK" = "$expected_disk" ] ||
+		fail "disk $disk_arg resolves to $DISK, not the root disk $expected_disk for $PART"
+fi
+
+if [ -b "$DISK" ]; then
+	sector_size=$(blockdev --getss "$DISK" 2>/dev/null) ||
+		fail "blockdev --getss $DISK failed"
+	disk_sectors=$(blockdev --getsz "$DISK" 2>/dev/null) ||
+		fail "blockdev --getsz $DISK failed"
+elif [ "$TEST_ALLOW_FILE" = 1 ] && [ -f "$DISK" ]; then
+	sector_size=512
+	file_bytes=$(ls -ln "$DISK" 2>/dev/null | awk 'NR==1 {print $5}')
+	is_num "$file_bytes" || fail "cannot determine the size of $DISK"
+	[ $((file_bytes % 512)) -eq 0 ] ||
+		fail "test disk $DISK size $file_bytes is not a multiple of 512"
+	disk_sectors=$((file_bytes / 512))
+else
+	if [ "$AUTO" -eq 1 ]; then
+		skip "disk $DISK is not a block device"
+	fi
+	fail "disk $DISK is not a block device"
+fi
+[ "$sector_size" = 512 ] ||
+	fail "unsupported sector size $sector_size (expected 512)"
+is_num "$disk_sectors" || fail "invalid disk sector count '$disk_sectors'"
+[ "$disk_sectors" -gt 0 ] || fail "disk reports zero sectors"
+disk_end=$((disk_sectors - 1))
+target_last_usable=$((disk_sectors - 34))
+[ "$target_last_usable" -ge 34 ] ||
+	fail "disk $DISK is too small for GPT ($disk_sectors sectors)"
+
+if [ "$root_fstype" != ext4 ]; then
+	if [ "$AUTO" -eq 1 ]; then
+		skip "root filesystem type '$root_fstype' is not ext4"
+	fi
+	fail "root filesystem type '$root_fstype' is not ext4"
+fi
+
+TMP=${TMPDIR:-/tmp}/ae350-gpt-expand.$$
+mkdir -p "$TMP" || fail "cannot create temporary directory $TMP"
+cleanup_tmp() {
+	rm -rf "$TMP" 2>/dev/null || true
+}
+cleanup_all() {
+	release_lock
+	cleanup_tmp
+}
+trap 'cleanup_tmp' EXIT
+
+# --- GPT validation --------------------------------------------------------
+pmbr_validate() {
+	dd if="$DISK" of="$TMP/pmbr" bs=512 count=1 2>/dev/null ||
+		fail "cannot read the protective MBR"
+
+	sig=$(od -An -tx1 -j 510 -N2 "$TMP/pmbr" 2>/dev/null | tr -d ' \n' | tr 'A-F' 'a-f')
+	[ "$sig" = 55aa ] ||
+		fail "protective MBR signature is '$sig' (expected 55aa)"
+
+	ee_count=0
+	ee_index=0
+	i=0
+	while [ "$i" -lt 4 ]; do
+		ent=$((446 + i * 16))
+		raw=$(bytes_hex "$TMP/pmbr" "$ent" 16)
+		[ ${#raw} -eq 32 ] ||
+			fail "cannot read protective MBR entry $((i + 1))"
+		if ! is_zero_hex "$raw"; then
+			etype=$(bytes_hex "$TMP/pmbr" $((ent + 4)) 1)
+			[ "$etype" = ee ] ||
+				fail "protective MBR entry $((i + 1)) has type 0x$etype (only one 0xEE entry is allowed)"
+			ee_count=$((ee_count + 1))
+			ee_index=$((i + 1))
+			ee_start=$(le32_at "$TMP/pmbr" $((ent + 8)))
+			ee_size=$(le32_at "$TMP/pmbr" $((ent + 12)))
+		fi
+		i=$((i + 1))
+	done
+
+	[ "$ee_count" -eq 1 ] ||
+		fail "protective MBR does not contain exactly one 0xEE entry"
+	[ "$ee_index" -eq 1 ] ||
+		fail "protective MBR 0xEE entry is in slot $ee_index (expected slot 1)"
+	[ "$ee_start" = 1 ] ||
+		fail "protective MBR 0xEE start LBA is $ee_start (expected 1)"
+	is_num "$ee_size" || fail "protective MBR 0xEE size is invalid"
+	[ "$ee_size" -ge 34 ] ||
+		fail "protective MBR 0xEE size $ee_size is too small to cover GPT"
+	[ "$ee_size" -le 4294967295 ] ||
+		fail "protective MBR 0xEE size $ee_size exceeds 32 bits"
+	if [ "$ee_size" -ne 4294967295 ]; then
+		[ $((ee_start + ee_size - 1)) -le "$disk_end" ] ||
+			fail "protective MBR 0xEE entry extends beyond the disk"
+		[ $((ee_start + ee_size - 1)) -ge "$V_backup_lba" ] ||
+			fail "protective MBR 0xEE entry does not cover the backup GPT at LBA $V_backup_lba"
+	fi
+}
+
+header_validate() {
+	# $1 = 512-byte header snapshot, $2 = expected my_lba, $3 = label
+	hv_file=$1
+	hv_my=$2
+	hv_label=$3
+
+	hv_sig=$(dd if="$hv_file" bs=1 count=8 2>/dev/null)
+	[ "$hv_sig" = "EFI PART" ] ||
+		fail "$hv_label GPT header signature is invalid"
+	hv_rev=$(le32_at "$hv_file" 8)
+	[ "$hv_rev" = 65536 ] ||
+		fail "$hv_label GPT revision is $hv_rev (expected 0x00010000)"
+	hv_size=$(le32_at "$hv_file" 12)
+	is_num "$hv_size" || fail "$hv_label GPT header size is invalid"
+	[ "$hv_size" -ge 92 ] && [ "$hv_size" -le 512 ] ||
+		fail "$hv_label GPT header size $hv_size is out of range"
+
+	hv_crc_stored=$(le32_hex_at "$hv_file" 16) ||
+		fail "$hv_label GPT header CRC field is unreadable"
+	dd if="$hv_file" of="$TMP/hdr-crc" bs=1 count="$hv_size" 2>/dev/null ||
+		fail "cannot snapshot the $hv_label GPT header"
+	printf '\0\0\0\0' | dd of="$TMP/hdr-crc" bs=1 seek=16 conv=notrunc 2>/dev/null ||
+		fail "cannot zero the $hv_label GPT header CRC field"
+	hv_crc_calc=$(crc32_file "$TMP/hdr-crc") ||
+		fail "CRC32 is required (BusyBox crc32 or gzip fallback)"
+	[ "$hv_crc_calc" = "$hv_crc_stored" ] ||
+		fail "$hv_label GPT header CRC mismatch (stored $hv_crc_stored, computed $hv_crc_calc)"
+
+	hv_my_actual=$(le64_at "$hv_file" 24) || fail "$hv_label GPT my_lba is invalid"
+	[ "$hv_my_actual" = "$hv_my" ] ||
+		fail "$hv_label GPT my_lba is $hv_my_actual (expected $hv_my)"
+
+	HV_alt=$(le64_at "$hv_file" 32) || fail "$hv_label GPT alternate_lba is invalid"
+	HV_first=$(le64_at "$hv_file" 40) || fail "$hv_label GPT first_usable_lba is invalid"
+	HV_last=$(le64_at "$hv_file" 48) || fail "$hv_label GPT last_usable_lba is invalid"
+	HV_guid=$(bytes_hex "$hv_file" 56 16)
+	[ ${#HV_guid} -eq 32 ] ||
+		fail "cannot read the $hv_label GPT disk GUID"
+	! is_zero_hex "$HV_guid" ||
+		fail "$hv_label GPT disk GUID is zero"
+	HV_entry_lba=$(le64_at "$hv_file" 72) ||
+		fail "$hv_label GPT partition entry array LBA is invalid"
+	HV_num=$(le32_at "$hv_file" 80) ||
+		fail "$hv_label GPT entry count is invalid"
+	HV_esize=$(le32_at "$hv_file" 84) ||
+		fail "$hv_label GPT entry size is invalid"
+	HV_entries_crc=$(le32_hex_at "$hv_file" 88) ||
+		fail "$hv_label GPT entry array CRC is unreadable"
+
+	[ "$HV_num" = 128 ] && [ "$HV_esize" = 128 ] ||
+		fail "$hv_label GPT entry geometry ${HV_num}x${HV_esize} is unsupported (expected 128x128)"
+}
+
+validate_gpt() {
+	# Validate the complete GPT. On success, V_* describe the current table.
+	dd if="$DISK" of="$TMP/primary-header" bs=512 skip=1 count=1 2>/dev/null ||
+		fail "cannot read the primary GPT header"
+	header_validate "$TMP/primary-header" 1 primary
+	p_alt=$HV_alt
+	p_first=$HV_first
+	p_last=$HV_last
+	p_guid=$HV_guid
+	p_entry_lba=$HV_entry_lba
+	p_num=$HV_num
+	p_esize=$HV_esize
+	p_entries_crc=$HV_entries_crc
+
+	[ "$p_entry_lba" = 2 ] ||
+		fail "primary GPT entry array LBA is $p_entry_lba (expected 2)"
+	[ "$p_first" -ge 34 ] ||
+		fail "primary GPT first usable LBA $p_first is below 34"
+	[ "$p_last" -ge "$p_first" ] ||
+		fail "primary GPT last usable LBA $p_last is below first usable LBA $p_first"
+	[ "$p_last" -le "$target_last_usable" ] ||
+		fail "primary GPT last usable LBA $p_last is beyond disk_sectors-34 ($target_last_usable)"
+	[ "$p_alt" -ge 67 ] ||
+		fail "primary GPT backup LBA $p_alt is too low"
+	[ "$p_alt" -le "$disk_end" ] ||
+		fail "primary GPT backup LBA $p_alt is beyond the disk end $disk_end"
+	[ "$p_alt" = $((p_last + 33)) ] ||
+		fail "primary GPT backup LBA $p_alt is inconsistent with last usable LBA $p_last (expected $((p_last + 33)))"
+
+	V_relocate=0
+	if [ "$p_alt" -eq "$disk_end" ]; then
+		[ "$p_last" = "$target_last_usable" ] ||
+			fail "primary GPT last usable LBA $p_last is not disk_sectors-34 ($target_last_usable)"
+	else
+		[ "$p_last" -lt "$target_last_usable" ] ||
+			fail "primary GPT backup is not at the card end but last usable LBA is not below disk_sectors-34"
+		V_relocate=1
+	fi
+	V_backup_lba=$p_alt
+	V_backup_array_lba=$((p_alt - 32))
+	[ "$V_backup_array_lba" -ge 35 ] ||
+		fail "backup GPT entry array LBA $V_backup_array_lba overlaps the primary GPT"
+
+	dd if="$DISK" of="$TMP/entries-primary" bs=512 skip=2 count=32 2>/dev/null ||
+		fail "cannot read the primary GPT entry array"
+	[ "$(crc32_file "$TMP/entries-primary")" = "$p_entries_crc" ] ||
+		fail "primary GPT entry array CRC mismatch"
+
+	dd if="$DISK" of="$TMP/backup-header" bs=512 skip="$V_backup_lba" count=1 2>/dev/null ||
+		fail "cannot read the backup GPT header at LBA $V_backup_lba"
+	header_validate "$TMP/backup-header" "$V_backup_lba" backup
+	b_alt=$HV_alt
+	b_first=$HV_first
+	b_last=$HV_last
+	b_guid=$HV_guid
+	b_entry_lba=$HV_entry_lba
+	b_num=$HV_num
+	b_esize=$HV_esize
+	b_entries_crc=$HV_entries_crc
+
+	[ "$b_alt" = 1 ] ||
+		fail "backup GPT alternate LBA is $b_alt (expected 1)"
+	[ "$b_first" = "$p_first" ] ||
+		fail "backup GPT first usable LBA $b_first differs from primary $p_first"
+	[ "$b_last" = "$p_last" ] ||
+		fail "backup GPT last usable LBA $b_last differs from primary $p_last"
+	[ "$b_guid" = "$p_guid" ] ||
+		fail "backup GPT disk GUID differs from primary"
+	[ "$b_entry_lba" = "$V_backup_array_lba" ] ||
+		fail "backup GPT entry array LBA is $b_entry_lba (expected $V_backup_array_lba)"
+	[ "$b_num" = "$p_num" ] && [ "$b_esize" = "$p_esize" ] ||
+		fail "backup GPT entry geometry differs from primary"
+	[ "$b_entries_crc" = "$p_entries_crc" ] ||
+		fail "backup GPT entry array CRC field differs from primary"
+
+	dd if="$DISK" of="$TMP/entries-backup" bs=512 skip="$V_backup_array_lba" count=32 2>/dev/null ||
+		fail "cannot read the backup GPT entry array at LBA $V_backup_array_lba"
+	[ "$(crc32_file "$TMP/entries-backup")" = "$p_entries_crc" ] ||
+		fail "backup GPT entry array CRC mismatch"
+	cmp -s "$TMP/entries-primary" "$TMP/entries-backup" ||
+		fail "primary and backup GPT entry arrays differ"
+
+	dd if="$TMP/entries-primary" of="$TMP/p1-entry" bs=128 skip=0 count=1 2>/dev/null ||
+		fail "cannot read GPT partition entry 1"
+	dd if="$TMP/entries-primary" of="$TMP/p2-entry" bs=128 skip=1 count=1 2>/dev/null ||
+		fail "cannot read GPT partition entry 2"
+
+	p1_type=$(bytes_hex "$TMP/p1-entry" 0 16)
+	p2_type=$(bytes_hex "$TMP/p2-entry" 0 16)
+	p1_guid=$(bytes_hex "$TMP/p1-entry" 16 16)
+	p2_guid=$(bytes_hex "$TMP/p2-entry" 16 16)
+	[ ${#p1_type} -eq 32 ] && [ ${#p2_type} -eq 32 ] &&
+		[ ${#p1_guid} -eq 32 ] && [ ${#p2_guid} -eq 32 ] ||
+		fail "cannot read the p1/p2 GPT type and partition GUIDs"
+	[ "$p1_type" = "$EFI_ESP_GUID" ] ||
+		fail "p1 GPT type GUID $p1_type is not the EFI System Partition GUID $EFI_ESP_GUID"
+	[ "$p2_type" = "$EFI_LINUX_GUID" ] ||
+		fail "p2 GPT type GUID $p2_type is not the Linux filesystem GUID $EFI_LINUX_GUID"
+	[ -n "$p1_guid" ] && ! is_zero_hex "$p1_guid" ||
+		fail "p1 partition GUID is zero"
+	[ -n "$p2_guid" ] && ! is_zero_hex "$p2_guid" ||
+		fail "p2 partition GUID is zero"
+	[ "$p1_guid" != "$p2_guid" ] ||
+		fail "p1 and p2 partition GUIDs are identical"
+
+	p1_start=$(le64_at "$TMP/p1-entry" 32) || fail "p1 start LBA is invalid"
+	p1_end=$(le64_at "$TMP/p1-entry" 40) || fail "p1 end LBA is invalid"
+	p2_start=$(le64_at "$TMP/p2-entry" 32) || fail "p2 start LBA is invalid"
+	p2_end=$(le64_at "$TMP/p2-entry" 40) || fail "p2 end LBA is invalid"
+	for v in "$p1_start" "$p1_end" "$p2_start" "$p2_end"; do
+		is_num "$v" || fail "invalid GPT partition geometry value '$v'"
+	done
+	[ "$p1_end" -ge "$p1_start" ] || fail "p1 end $p1_end is before p1 start $p1_start"
+	[ "$p2_end" -ge "$p2_start" ] || fail "p2 end $p2_end is before p2 start $p2_start"
+	[ "$p1_start" -ge "$p_first" ] ||
+		fail "p1 start $p1_start is below first usable LBA $p_first"
+	[ "$p2_start" -ge "$p_first" ] ||
+		fail "p2 start $p2_start is below first usable LBA $p_first"
+	[ "$p1_end" -le "$p_last" ] ||
+		fail "p1 end $p1_end is beyond last usable LBA $p_last"
+	[ "$p2_end" -le "$p_last" ] ||
+		fail "p2 end $p2_end is beyond last usable LBA $p_last"
+	[ "$p1_end" -lt "$p2_start" ] ||
+		fail "p1 end $p1_end overlaps p2 start $p2_start"
+
+	dd if="$TMP/entries-primary" of="$TMP/entries-extra" bs=128 skip=2 count=126 2>/dev/null ||
+		fail "cannot read the remaining GPT partition entries"
+	extra_hex=$(bytes_hex "$TMP/entries-extra" 0 16128)
+	[ ${#extra_hex} -eq 32256 ] ||
+		fail "cannot read the remaining GPT partition entries"
+	is_zero_hex "$extra_hex" ||
+		fail "additional GPT partition entries are present; only p1/p2 are supported"
+
+	pmbr_validate
+
+	V_first_usable=$p_first
+	V_last_usable=$p_last
+	V_disk_guid=$p_guid
+	V_p1_start=$p1_start
+	V_p1_end=$p1_end
+	V_p1_size=$((p1_end - p1_start + 1))
+	V_p2_start=$p2_start
+	V_p2_end=$p2_end
+	V_p2_size=$((p2_end - p2_start + 1))
+	V_p1_type=$p1_type
+	V_p2_type=$p2_type
+	V_p1_guid=$p1_guid
+	V_p2_guid=$p2_guid
+}
+
+validate_gpt
+
+# --- sfdisk view consistency and target geometry ---------------------------
+dump=$(sfdisk -d "$DISK" 2>/dev/null) || fail "sfdisk -d $DISK failed"
+p1_line=$(line_for "$dump" 1)
+p2_line=$(line_for "$dump" 2)
+[ -n "$p1_line" ] || fail "partition 1 not found in the GPT dump"
+[ -n "$p2_line" ] || fail "partition 2 not found in the GPT dump"
+
+if ! part_numbers=$(partition_numbers "$dump"); then
+	fail "GPT partition enumeration failed (awk/sort/empty); refusing to rewrite"
+fi
+unsupported=
+for part_n in $part_numbers; do
+	case "$part_n" in
+	1 | 2) ;;
+	*) unsupported="$unsupported $part_n" ;;
+	esac
+done
+unsupported=${unsupported# }
+[ -z "$unsupported" ] ||
+	fail "unsupported GPT layout: present=[$part_numbers]; only partitions 1/2 are supported (would delete:$unsupported)"
+
+p1_dump_start=$(get_field "$p1_line" start)
+p1_dump_size=$(get_field "$p1_line" size)
+p2_dump_start=$(get_field "$p2_line" start)
+p2_dump_size=$(get_field "$p2_line" size)
+p1_dump_type=$(norm_gpt_type "$(get_field "$p1_line" type)")
+p2_dump_type=$(norm_gpt_type "$(get_field "$p2_line" type)")
+for v in "$p1_dump_start" "$p1_dump_size" "$p2_dump_start" "$p2_dump_size"; do
+	is_num "$v" || fail "invalid sfdisk geometry value '$v'"
+done
+[ "$p1_dump_type" = "$EFI_ESP_TYPE_TEXT" ] ||
+	fail "sfdisk p1 type '$p1_dump_type' is not the EFI System Partition GUID"
+[ "$p2_dump_type" = "$EFI_LINUX_TYPE_TEXT" ] ||
+	fail "sfdisk p2 type '$p2_dump_type' is not the Linux filesystem GUID"
+[ "$p1_dump_start" = "$V_p1_start" ] && [ "$p1_dump_size" = "$V_p1_size" ] ||
+	fail "sfdisk p1 geometry disagrees with the raw GPT entry"
+[ "$p2_dump_start" = "$V_p2_start" ] && [ "$p2_dump_size" = "$V_p2_size" ] ||
+	fail "sfdisk p2 geometry disagrees with the raw GPT entry"
+
+first_lba_dump=$(printf '%s\n' "$dump" | sed -n 's/^first-lba:[[:space:]]*//p' | head -n 1)
+last_lba_dump=$(printf '%s\n' "$dump" | sed -n 's/^last-lba:[[:space:]]*//p' | head -n 1)
+[ "$first_lba_dump" = "$V_first_usable" ] ||
+	fail "sfdisk first-lba $first_lba_dump differs from the raw GPT header $V_first_usable"
+[ "$last_lba_dump" = "$V_last_usable" ] ||
+	fail "sfdisk last-lba $last_lba_dump differs from the raw GPT header $V_last_usable"
+label_id=$(printf '%s\n' "$dump" | sed -n 's/^label-id:[[:space:]]*//p' | head -n 1)
+[ -n "$label_id" ] || fail "sfdisk dump has no GPT label-id"
+
+new_p2_size=$((target_last_usable - V_p2_start + 1))
+is_num "$new_p2_size" || fail "computed p2 target size is invalid"
+[ "$new_p2_size" -ge "$V_p2_size" ] ||
+	fail "refusing to shrink p2 (current $V_p2_size, target $new_p2_size)"
+if [ $((new_p2_size % 2)) -ne 0 ]; then
+	new_p2_size=$((new_p2_size - 1))
+fi
+[ "$new_p2_size" -ge "$V_p2_size" ] ||
+	fail "refusing to shrink p2 after even-size adjustment"
+new_p2_end=$((V_p2_start + new_p2_size - 1))
+[ "$new_p2_end" -le "$target_last_usable" ] ||
+	fail "computed p2 end $new_p2_end is beyond last usable LBA $target_last_usable"
+
+grow_p2=0
+[ "$new_p2_size" -gt "$V_p2_size" ] && grow_p2=1
+relocate=0
+[ "$V_relocate" -eq 1 ] && relocate=1
+
+if [ "$DRY_RUN" -eq 1 ]; then
+	log "DRY-RUN: disk=$DISK disk_sectors=$disk_sectors sector_size=$sector_size"
+	log "DRY-RUN: PMBR+GPT validated; disk_guid=$V_disk_guid"
+	log "DRY-RUN: p1 start=$V_p1_start size=$V_p1_size type=$V_p1_type (unchanged)"
+	log "DRY-RUN: p2 start=$V_p2_start size=$V_p2_size -> $new_p2_size (end $new_p2_end)"
+	log "DRY-RUN: last usable LBA $V_last_usable -> $target_last_usable"
+	if [ "$relocate" -eq 1 ]; then
+		log "DRY-RUN: backup GPT LBA $V_backup_lba -> $disk_end (relocate to card end)"
+	else
+		log "DRY-RUN: backup GPT already at card end LBA $V_backup_lba"
+	fi
+	log "DRY-RUN: grow_p2=$grow_p2 relocate_backup=$relocate"
+	exit 0
+fi
+
+# --- state markers ---------------------------------------------------------
+pending_file=$STATE_DIR/reboot-pending
+done_file=$STATE_DIR/done
+attempts_file=$STATE_DIR/attempts
+
+done_matches_current() {
+	[ -f "$done_file" ] || return 1
+	d_disk=$(sed -n 's/^disk_sectors=//p' "$done_file" 2>/dev/null | head -n 1)
+	d_last=$(sed -n 's/^last_usable=//p' "$done_file" 2>/dev/null | head -n 1)
+	d_p1s=$(sed -n 's/^p1_start=//p' "$done_file" 2>/dev/null | head -n 1)
+	d_p1z=$(sed -n 's/^p1_size=//p' "$done_file" 2>/dev/null | head -n 1)
+	d_p2s=$(sed -n 's/^p2_start=//p' "$done_file" 2>/dev/null | head -n 1)
+	d_p2z=$(sed -n 's/^p2_size=//p' "$done_file" 2>/dev/null | head -n 1)
+	d_backup=$(sed -n 's/^backup_lba=//p' "$done_file" 2>/dev/null | head -n 1)
+	for v in "$d_disk" "$d_last" "$d_p1s" "$d_p1z" "$d_p2s" "$d_p2z" "$d_backup"; do
+		is_num "$v" || return 1
+	done
+	[ "$d_disk" = "$disk_sectors" ] || return 1
+	[ "$d_last" = "$target_last_usable" ] || return 1
+	[ "$d_backup" = "$disk_end" ] || return 1
+	[ "$d_p1s" = "$V_p1_start" ] || return 1
+	[ "$d_p1z" = "$V_p1_size" ] || return 1
+	[ "$d_p2s" = "$V_p2_start" ] || return 1
+	[ "$d_p2z" = "$new_p2_size" ] || return 1
+	[ "$V_p2_size" = "$new_p2_size" ] || return 1
+	[ "$V_last_usable" = "$target_last_usable" ] || return 1
+	[ "$V_backup_lba" = "$disk_end" ] || return 1
+	return 0
+}
+
+DONE_INVALID=0
+if [ -f "$done_file" ] && [ "$FORCE" -ne 1 ]; then
+	if done_matches_current; then
+		if [ -f "$pending_file" ]; then
+			log "NOOP: done marker present (geometry matches); stale reboot-pending ignored"
+		else
+			log "NOOP: done marker present (geometry matches)"
+		fi
+		exit 0
+	fi
+	DONE_INVALID=1
+	log "IGNORE_DONE: done marker geometry does not match the current disk/table"
+fi
+
+if [ "$grow_p2" -eq 0 ] && [ "$relocate" -eq 0 ] && [ "$FORCE" -ne 1 ] && [ ! -f "$pending_file" ]; then
+	case ",$root_opts," in
+	*,rw,*) ;;
+	*)
+		log "NOOP: p2 already at disk end; root is read-only (no state writes; cannot verify/resize filesystem)"
+		exit 0
+		;;
+	esac
+fi
+
+mkdir -p "$STATE_DIR" || fail "cannot create state directory $STATE_DIR"
+LOCK_FILE=$STATE_DIR/lock
+LOCK_HELD=0
+boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || printf '')
+[ -n "$boot_id" ] || fail "cannot read /proc/sys/kernel/random/boot_id for the state lock"
+
+write_attempts() {
+	attempts=$1
+	attempts_tmp=$attempts_file.tmp.$$
+	printf '%s\n' "$attempts" >"$attempts_tmp" ||
+		fail "cannot write attempts marker $attempts_tmp"
+	mv "$attempts_tmp" "$attempts_file" ||
+		fail "cannot commit attempts marker $attempts_file"
+	sync
+}
+
+release_lock() {
+	if [ "$LOCK_HELD" -eq 1 ]; then
+		flock -u 9 2>/dev/null || true
+		exec 9>&-
+		LOCK_HELD=0
+	fi
+}
+
+acquire_lock() {
+	command -v flock >/dev/null 2>&1 ||
+		fail "flock is required for the state lock (util-linux/BusyBox); install/provide flock"
+	if [ -d "$LOCK_FILE" ]; then
+		fail "legacy lock directory $LOCK_FILE present; remove it manually and retry"
+	fi
+	if [ -s "$LOCK_FILE" ]; then
+		log "LOCK_FILE: existing stale content ignored (flock is authoritative)"
+	fi
+	exec 9>>"$LOCK_FILE" || fail "cannot open lock file $LOCK_FILE"
+	if flock -n 9; then
+		printf '%s %s\n' "$$" "$boot_id" >"$LOCK_FILE" 2>/dev/null || true
+		LOCK_HELD=1
+		return 0
+	fi
+	log "NOOP: another instance holds $LOCK_FILE (flock busy)"
+	exec 9>&-
+	return 1
+}
+
+attempts=0
+if [ -f "$attempts_file" ]; then
+	attempts=$(cat "$attempts_file" 2>/dev/null || printf 0)
+	is_num "$attempts" || attempts=0
+fi
+attempts_prelock=$attempts
+
+acquire_lock || exit 0
+on_signal() {
+	log "SIGNAL: $1; releasing lock and exiting"
+	release_lock
+	exit "$2"
+}
+trap 'cleanup_all' EXIT
+trap 'on_signal HUP 129' HUP
+trap 'on_signal INT 130' INT
+trap 'on_signal TERM 143' TERM
+
+attempts=0
+if [ -f "$attempts_file" ]; then
+	attempts=$(cat "$attempts_file" 2>/dev/null || printf 0)
+	is_num "$attempts" || attempts=0
+fi
+log "ATTEMPTS: prelock=${attempts_prelock:-0} locked=$attempts"
+
+if [ "$DONE_INVALID" -eq 1 ]; then
+	rm -f "$done_file" "$attempts_file" ||
+		fail "cannot reset stale done/attempts markers"
+	attempts=0
+	log "IGNORE_DONE: reset stale done/attempts for the current geometry"
+fi
+
+if [ "$AUTO" -eq 1 ] && [ "$FORCE" -ne 1 ] && [ "$attempts" -ge 2 ]; then
+	fail "automatic attempt limit reached before write"
+fi
+
+check_rw_root() {
+	case ",$root_opts," in
+	*,rw,*) ;;
+	*) fail "root mount $ROOT_MOUNT is read-only; cannot resize online" ;;
+	esac
+}
+
+do_resize2fs() {
+	check_rw_root
+	resize_out=$TMP/resize.out
+	resize2fs "$PART" >"$resize_out" 2>&1
+	resize_rc=$?
+	while IFS= read -r line; do
+		log "resize2fs: $line"
+	done <"$resize_out"
+	[ "$resize_rc" -eq 0 ] || {
+		rm -f "$resize_out"
+		fail "resize2fs $PART failed (rc=$resize_rc)"
+	}
+	fs_size_pair=$(sed -n 's/.*is now \([0-9][0-9]*\) (\([0-9][0-9]*\)k) blocks long.*/\1 \2/p' "$resize_out" | tail -n 1)
+	[ -n "$fs_size_pair" ] || fs_size_pair=$(sed -n 's/.*is already \([0-9][0-9]*\) (\([0-9][0-9]*\)k) blocks long.*/\1 \2/p' "$resize_out" | tail -n 1)
+	rm -f "$resize_out"
+	[ -n "$fs_size_pair" ] ||
+		fail "cannot parse the resize2fs filesystem size"
+	fs_n=${fs_size_pair% *}
+	fs_k=${fs_size_pair#* }
+	is_num "$fs_n" && is_num "$fs_k" ||
+		fail "invalid resize2fs size '$fs_size_pair'"
+	fs_1k=$((fs_n * fs_k))
+	target_1k=$((new_p2_size / 2))
+	# resize2fs rounds the end of the filesystem down to a 4 KiB boundary
+	# (4 x 1K blocks for a 1K ext4, 1 x 4K block for a 4K ext4). The p2
+	# partition itself is only required to be even (1K-aligned), so accept
+	# exactly that aligned floor; a larger underfill is a failure.
+	aligned_1k=$((target_1k - (target_1k % 4)))
+	[ "$fs_1k" -le "$target_1k" ] ||
+		fail "filesystem size $fs_1k 1K blocks exceeds target $target_1k"
+	[ "$fs_1k" -ge "$aligned_1k" ] ||
+		fail "filesystem size $fs_1k 1K blocks underfills the final 4 KiB of target $target_1k (aligned floor $aligned_1k)"
+	kernel_p2=$(kernel_part_sectors)
+	is_num "$kernel_p2" || kernel_p2=0
+	[ "$kernel_p2" = "$new_p2_size" ] ||
+		fail "kernel p2 size $kernel_p2 != target $new_p2_size after resize2fs"
+	if [ "$fs_1k" -ne "$target_1k" ]; then
+		log "resize2fs: filesystem size $fs_1k 1K blocks is the 4K-aligned floor of target $target_1k"
+	else
+		log "resize2fs: filesystem size $fs_1k 1K blocks equals target $target_1k"
+	fi
+}
+
+finish_success() {
+	{
+		printf 'completed_at=%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || printf unknown)"
+		printf 'disk=%s\n' "$DISK"
+		printf 'disk_sectors=%s\n' "$disk_sectors"
+		printf 'last_usable=%s\n' "$target_last_usable"
+		printf 'backup_lba=%s\n' "$V_backup_lba"
+		printf 'p1_start=%s\np1_size=%s\n' "$V_p1_start" "$V_p1_size"
+		printf 'p2_start=%s\np2_size=%s\n' "$V_p2_start" "$new_p2_size"
+		printf 'p1_type=%s\np2_type=%s\n' "$V_p1_type" "$V_p2_type"
+		printf 'disk_guid=%s\n' "$V_disk_guid"
+	} >"$STATE_DIR/done.tmp" || fail "cannot write done marker"
+	mv "$STATE_DIR/done.tmp" "$done_file" || fail "cannot commit done marker"
+	rm -f "$pending_file" "$attempts_file"
+	sync
+	log "PASS: p2 expanded to $new_p2_size sectors (end $new_p2_end, last usable $target_last_usable); p1 and GUIDs preserved"
+	exit 0
+}
+
+write_pending() {
+	{
+		printf 'created_at=%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || printf unknown)"
+		printf 'disk=%s\n' "$DISK"
+		printf 'disk_sectors=%s\n' "$disk_sectors"
+		printf 'last_usable=%s\n' "$target_last_usable"
+		printf 'backup_lba=%s\n' "$V_backup_lba"
+		printf 'p1_start=%s\np1_size=%s\n' "$V_p1_start" "$V_p1_size"
+		printf 'p2_start=%s\np2_size=%s\n' "$V_p2_start" "$new_p2_size"
+	} >"$pending_file.tmp" || fail "cannot write reboot-pending marker"
+	mv "$pending_file.tmp" "$pending_file" || fail "cannot commit reboot-pending marker"
+	sync
+}
+
+# --- resume an already-written table after a reboot ------------------------
+if [ -f "$pending_file" ] && [ "$FORCE" -ne 1 ]; then
+	pending_disk=$(sed -n 's/^disk_sectors=//p' "$pending_file" 2>/dev/null | head -n 1)
+	pending_last=$(sed -n 's/^last_usable=//p' "$pending_file" 2>/dev/null | head -n 1)
+	pending_backup=$(sed -n 's/^backup_lba=//p' "$pending_file" 2>/dev/null | head -n 1)
+	pending_p1s=$(sed -n 's/^p1_start=//p' "$pending_file" 2>/dev/null | head -n 1)
+	pending_p1z=$(sed -n 's/^p1_size=//p' "$pending_file" 2>/dev/null | head -n 1)
+	pending_p2s=$(sed -n 's/^p2_start=//p' "$pending_file" 2>/dev/null | head -n 1)
+	pending_p2z=$(sed -n 's/^p2_size=//p' "$pending_file" 2>/dev/null | head -n 1)
+	for v in "$pending_disk" "$pending_last" "$pending_backup" "$pending_p1s" "$pending_p1z" "$pending_p2s" "$pending_p2z"; do
+		is_num "$v" || fail "reboot-pending marker is malformed"
+	done
+	[ "$pending_disk" = "$disk_sectors" ] ||
+		fail "reboot-pending disk_sectors $pending_disk != current $disk_sectors"
+	[ "$pending_last" = "$target_last_usable" ] ||
+		fail "reboot-pending last_usable $pending_last != target $target_last_usable"
+	[ "$pending_backup" = "$disk_end" ] ||
+		fail "reboot-pending backup_lba $pending_backup != disk end $disk_end"
+	[ "$pending_p1s" = "$V_p1_start" ] && [ "$pending_p1z" = "$V_p1_size" ] ||
+		fail "reboot-pending p1 geometry differs from the current GPT"
+	[ "$pending_p2s" = "$V_p2_start" ] ||
+		fail "reboot-pending p2_start $pending_p2s != current $V_p2_start"
+	[ "$pending_p2z" = "$new_p2_size" ] ||
+		fail "reboot-pending p2_size $pending_p2z != target $new_p2_size"
+	[ "$V_p2_size" = "$new_p2_size" ] ||
+		fail "reboot-pending marker exists but the on-disk p2 size $V_p2_size is not the target $new_p2_size"
+	[ "$V_last_usable" = "$target_last_usable" ] && [ "$V_backup_lba" = "$disk_end" ] ||
+		fail "reboot-pending marker exists but the GPT backup/header is not fully relocated"
+
+	case ",$root_opts," in
+	*,rw,*) ;;
+	*) fail "root mount $ROOT_MOUNT is read-only; cannot resume online resize" ;;
+	esac
+	if [ "$AUTO" -eq 1 ] && [ "$FORCE" -ne 1 ]; then
+		write_attempts $((attempts + 1))
+	fi
+	kernel_p2=$(kernel_part_sectors)
+	is_num "$kernel_p2" || kernel_p2=0
+	if [ "$kernel_p2" != "$new_p2_size" ]; then
+		log "REBOOT_PENDING: kernel p2 size $kernel_p2 != on-disk $new_p2_size; reboot still required"
+		exit "$EXIT_REBOOT"
+	fi
+	log "RESUME: reboot-pending marker found; table already expanded; running resize2fs"
+	do_resize2fs
+	finish_success
+fi
+
+if [ "$grow_p2" -eq 0 ] && [ "$relocate" -eq 0 ]; then
+	case ",$root_opts," in
+	*,rw,*)
+		if [ "$AUTO" -eq 1 ] && [ "$FORCE" -ne 1 ]; then
+			write_attempts $((attempts + 1))
+		fi
+		log "RECOVER: table already ends at disk end; checking filesystem size"
+		do_resize2fs
+		finish_success
+		;;
+	*)
+		log "NOOP: p2 already at disk end; root is read-only (cannot verify/resize filesystem)"
+		exit 0
+		;;
+	esac
+fi
+
+check_rw_root
+
+old_p2_size=$V_p2_size
+
+if [ "$AUTO" -eq 1 ] && [ "$FORCE" -ne 1 ]; then
+	write_attempts $((attempts + 1))
+fi
+
+# --- back up the old GPT areas before any write ---------------------------
+mbr_before=$TMP/pmbr-before
+primary_backup=$STATE_DIR/gpt-primary-0-33.bin
+backup_backup=$STATE_DIR/gpt-backup-last-33.bin
+geometry_before=$STATE_DIR/geometry-before.txt
+geometry_after=$STATE_DIR/geometry-after.txt
+old_backup_copy=$STATE_DIR/gpt-old-backup.bin
+if [ -e "$primary_backup" ] || [ -e "$backup_backup" ] || [ -e "$old_backup_copy" ]; then
+	stamp=$(date -u '+%Y%m%dT%H%M%SZ' 2>/dev/null || printf '%s' "$$")
+	primary_backup=$STATE_DIR/gpt-primary-0-33.$stamp.bin
+	backup_backup=$STATE_DIR/gpt-backup-last-33.$stamp.bin
+	old_backup_copy=$STATE_DIR/gpt-old-backup.$stamp.bin
+	log "backup: preserving prior backups with timestamp $stamp"
+fi
+
+dd if="$DISK" of="$mbr_before" bs=512 count=1 2>/dev/null ||
+	fail "cannot snapshot the protective MBR before the write"
+dd if="$DISK" of="$primary_backup" bs=512 count=34 2>"$STATE_DIR/dd-primary.log" ||
+	fail "primary GPT backup failed"
+dd if="$DISK" of="$backup_backup" bs=512 skip=$((disk_sectors - 33)) count=33 2>"$STATE_DIR/dd-backup.log" ||
+	fail "backup GPT backup failed"
+[ -s "$primary_backup" ] || fail "primary GPT backup is empty"
+[ -s "$backup_backup" ] || fail "backup GPT backup is empty"
+primary_backup_bytes=$(wc -c <"$primary_backup" 2>/dev/null)
+backup_backup_bytes=$(wc -c <"$backup_backup" 2>/dev/null)
+[ "$primary_backup_bytes" = 17408 ] ||
+	fail "primary GPT backup is $primary_backup_bytes bytes (expected 17408)"
+[ "$backup_backup_bytes" = 16896 ] ||
+	fail "backup GPT backup is $backup_backup_bytes bytes (expected 16896)"
+if [ "$relocate" -eq 1 ]; then
+	dd if="$DISK" of="$old_backup_copy" bs=512 skip=$((V_backup_lba - 32)) count=33 2>"$STATE_DIR/dd-old-backup.log" ||
+		fail "old backup GPT audit copy failed"
+fi
+printf '%s\n' "$dump" >"$geometry_before" || fail "cannot save geometry-before"
+cp "$TMP/p1-entry" "$TMP/p1-entry-before" || fail "cannot save the pre-write p1 entry"
+cp "$TMP/p2-entry" "$TMP/p2-entry-before" || fail "cannot save the pre-write p2 entry"
+printf '%s\n' "$V_disk_guid" >"$TMP/disk-guid-before" || fail "cannot save the pre-write disk GUID"
+dd if="$mbr_before" of="$TMP/mbr-boot-before" bs=1 count=440 2>/dev/null ||
+	fail "cannot extract the pre-write MBR boot code"
+dd if="$mbr_before" of="$TMP/mbr-sig-before" bs=1 skip=440 count=4 2>/dev/null ||
+	fail "cannot extract the pre-write MBR disk signature"
+log "backup: primary LBA 0..33 ($primary_backup_bytes B), backup LBA $((disk_sectors - 33))..$disk_end ($backup_backup_bytes B)"
+sync
+
+# --- write the new table ---------------------------------------------------
+p2_new_line=$(printf '%s\n' "$p2_line" | sed "s/\(^\|,[[:space:]]*\)size=[[:space:]]*[0-9][0-9]*/\1size=$new_p2_size/")
+[ "$(get_field "$p2_new_line" size)" = "$new_p2_size" ] ||
+	fail "failed to rewrite the p2 size in the sfdisk dump line"
+[ "$(get_field "$p2_new_line" start)" = "$V_p2_start" ] ||
+	fail "p2 start changed while rewriting the sfdisk dump line"
+[ "$(norm_gpt_type "$(get_field "$p2_new_line" type)")" = "$EFI_LINUX_TYPE_TEXT" ] ||
+	fail "p2 type changed while rewriting the sfdisk dump line"
+
+sfdisk_script=$STATE_DIR/sfdisk-script.txt
+{
+	printf 'label: gpt\n'
+	printf 'label-id: %s\n' "$label_id"
+	printf 'first-lba: %s\n' "$V_first_usable"
+	printf 'last-lba: %s\n' "$target_last_usable"
+	printf 'unit: sectors\n'
+	printf 'sector-size: 512\n'
+	printf '%s\n' "$p1_line"
+	printf '%s\n' "$p2_new_line"
+} >"$sfdisk_script" || fail "cannot write the sfdisk script"
+
+sfdisk_opts="--wipe=never --no-reread --force"
+if sfdisk --help 2>&1 | grep -q 'no-tell-kernel'; then
+	sfdisk_opts="$sfdisk_opts --no-tell-kernel"
+fi
+sfdisk $sfdisk_opts "$DISK" <"$sfdisk_script" >"$STATE_DIR/sfdisk-write.log" 2>&1
+sfdisk_rc=$?
+[ "$sfdisk_rc" -eq 0 ] ||
+	fail "sfdisk write failed (rc=$sfdisk_rc; see $STATE_DIR/sfdisk-write.log; old GPT backup in $primary_backup)"
+
+# --- verify the written table ---------------------------------------------
+validate_gpt
+[ "$V_relocate" -eq 0 ] ||
+	fail "backup GPT was not relocated to the card end"
+[ "$V_last_usable" = "$target_last_usable" ] ||
+	fail "written GPT last usable LBA $V_last_usable != target $target_last_usable"
+[ "$V_backup_lba" = "$disk_end" ] ||
+	fail "written GPT backup LBA $V_backup_lba != disk end $disk_end"
+[ "$V_p2_start" = "$(le64_at "$TMP/p2-entry-before" 32)" ] ||
+	fail "p2 start changed after the table write"
+[ "$V_p2_size" = "$new_p2_size" ] ||
+	fail "p2 size after the write is $V_p2_size (expected $new_p2_size)"
+[ "$V_p2_end" = "$new_p2_end" ] ||
+	fail "p2 end after the write is $V_p2_end (expected $new_p2_end)"
+cmp -s "$TMP/p1-entry-before" "$TMP/p1-entry" ||
+	fail "p1 changed after the table write (old GPT backup in $primary_backup)"
+
+dd if="$TMP/p2-entry-before" of="$TMP/p2-before-head" bs=1 count=40 2>/dev/null ||
+	fail "cannot extract the pre-write p2 head"
+dd if="$TMP/p2-entry" of="$TMP/p2-after-head" bs=1 count=40 2>/dev/null ||
+	fail "cannot extract the post-write p2 head"
+cmp -s "$TMP/p2-before-head" "$TMP/p2-after-head" ||
+	fail "p2 type/GUID/start changed after the table write"
+dd if="$TMP/p2-entry-before" of="$TMP/p2-before-tail" bs=1 skip=48 count=80 2>/dev/null ||
+	fail "cannot extract the pre-write p2 tail"
+dd if="$TMP/p2-entry" of="$TMP/p2-after-tail" bs=1 skip=48 count=80 2>/dev/null ||
+	fail "cannot extract the post-write p2 tail"
+cmp -s "$TMP/p2-before-tail" "$TMP/p2-after-tail" ||
+	fail "p2 attributes/name changed after the table write"
+
+saved_disk_guid=$(cat "$TMP/disk-guid-before" 2>/dev/null)
+[ "$V_disk_guid" = "$saved_disk_guid" ] ||
+	fail "GPT disk GUID changed after the table write"
+p1_line_after=$(line_for "$(sfdisk -d "$DISK" 2>/dev/null)" 1)
+[ "$p1_line_after" = "$p1_line" ] ||
+	fail "sfdisk p1 line changed after the table write"
+
+dd if="$DISK" of="$TMP/pmbr-after" bs=512 count=1 2>/dev/null ||
+	fail "cannot read the protective MBR after the write"
+dd if="$TMP/pmbr-after" of="$TMP/mbr-boot-after" bs=1 count=440 2>/dev/null ||
+	fail "cannot extract the post-write MBR boot code"
+dd if="$TMP/pmbr-after" of="$TMP/mbr-sig-after" bs=1 skip=440 count=4 2>/dev/null ||
+	fail "cannot extract the post-write MBR disk signature"
+cmp -s "$TMP/mbr-boot-before" "$TMP/mbr-boot-after" ||
+	fail "MBR boot code changed after the table write"
+cmp -s "$TMP/mbr-sig-before" "$TMP/mbr-sig-after" ||
+	fail "MBR disk signature changed after the table write"
+printf '%s\n' "$(sfdisk -d "$DISK" 2>/dev/null)" >"$geometry_after" ||
+	fail "cannot save geometry-after"
+log "table: p1 unchanged; p2 size $old_p2_size -> $new_p2_size; backup GPT relocated to LBA $disk_end; GUIDs/names preserved"
+sync
+
+# --- update the live kernel table -----------------------------------------
+partx_ok=0
+if [ "$FORCE_REBOOT_PATH" -eq 1 ]; then
+	log "partx: skipped by --force-reboot-path"
+else
+	partx -u "$DISK" >"$STATE_DIR/partx-update.log" 2>&1
+	partx_rc=$?
+	kernel_p2=$(kernel_part_sectors)
+	is_num "$kernel_p2" || kernel_p2=0
+	if [ "$partx_rc" -eq 0 ] && [ "$kernel_p2" = "$new_p2_size" ]; then
+		partx_ok=1
+		log "partx: live p2 size updated to $kernel_p2 sectors"
+	else
+		log "partx: live update failed (rc=$partx_rc, kernel p2 size $kernel_p2, target $new_p2_size)"
+	fi
+fi
+
+if [ "$partx_ok" -ne 1 ]; then
+	write_pending
+	log "REBOOT_REQUIRED: partition table written; kernel p2 size not updated; resize2fs deferred"
+	exit "$EXIT_REBOOT"
+fi
+
+do_resize2fs
+finish_success

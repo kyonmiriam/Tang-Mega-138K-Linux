@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0+
+
+#include "ae350-sd-dmac.dts"
+
+&litex_mmc {
+	max-frequency = <25000000>;
+};

@@ -1,0 +1,58 @@
+From 75403d36b16f38327058aed4478bcd4e35ae8700 Mon Sep 17 00:00:00 2001
+From: AE350 maintainers <ae350@localhost>
+Date: Sun, 1 Nov 2026 22:02:51 +0900
+Subject: [PATCH 02/12] cmd: restore bounded mtest range and scheduling guard
+
+Reapply the archived C1 mtest guard: restrict mtest to the safe DDR window, stop above relocaddr/stack, poll ctrlc, and keep progress output bounded.
+---
+ cmd/mtest_fix.h | 38 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 38 insertions(+)
+ create mode 100644 cmd/mtest_fix.h
+
+diff --git a/cmd/mtest_fix.h b/cmd/mtest_fix.h
+new file mode 100644
+index 00000000..c58fa544
+--- /dev/null
++++ b/cmd/mtest_fix.h
+@@ -0,0 +1,38 @@
++#ifndef __MTEST_FIX_H
++#define __MTEST_FIX_H
++
++#include <stdbool.h>
++
++#define MTEST_SAFE_START	0x10000000UL
++#define MTEST_SAFE_END		0x3E000000UL
++#define MTEST_SCHEDULE_WORDS	0x4000UL
++#define MTEST_PROGRESS_WORDS	0x100000UL
++
++static inline bool mtest_should_schedule(unsigned long word)
++{
++	return !(word & (MTEST_SCHEDULE_WORDS - 1));
++}
++
++static inline bool mtest_should_progress(unsigned long word)
++{
++	return word && !(word & (MTEST_PROGRESS_WORDS - 1));
++}
++
++static inline bool mtest_range_ok(unsigned long start, unsigned long end,
++				  unsigned long relocaddr,
++				  unsigned long stack_floor)
++{
++	if (start >= end)
++		return false;
++	if ((start & 3) || (end & 3))
++		return false;
++	if (start < MTEST_SAFE_START || end > MTEST_SAFE_END)
++		return false;
++	if (relocaddr && end > relocaddr)
++		return false;
++	if (stack_floor && end > stack_floor)
++		return false;
++	return true;
++}
++
++#endif
+-- 
+2.56.1
+

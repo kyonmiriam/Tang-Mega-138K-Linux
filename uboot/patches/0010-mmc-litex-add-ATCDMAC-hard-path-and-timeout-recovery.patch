@@ -1,0 +1,680 @@
+From c0f00d954bd3d4997f8cdb01918e07ed9ba3749c Mon Sep 17 00:00:00 2001
+From: AE350 maintainers <ae350@localhost>
+Date: Sun, 22 Nov 2026 01:59:50 +0900
+Subject: [PATCH 10/12] mmc: litex: add ATCDMAC hard path and timeout recovery
+
+---
+ arch/riscv/dts/ae350_32.dts |   8 +-
+ drivers/mmc/litex_mmc.c     | 499 +++++++++++++++++++++++++++++++++---
+ 2 files changed, 468 insertions(+), 39 deletions(-)
+
+diff --git a/arch/riscv/dts/ae350_32.dts b/arch/riscv/dts/ae350_32.dts
+index cc039066..831b1c7e 100644
+--- a/arch/riscv/dts/ae350_32.dts
++++ b/arch/riscv/dts/ae350_32.dts
+@@ -173,10 +173,10 @@
+ 		compatible = "litex,mmc";
+ 		reg = <0xf8000000 0x100>,	/* phy    */
+ 		      <0xf8000100 0x100>,	/* core   */
+-		      <0xf8000200 0x100>,	/* reader */
+-		      <0xf8000300 0x100>,	/* writer */
+-		      <0xf8000400 0x100>;	/* irq    */
+-		reg-names = "phy", "core", "reader", "writer", "irq";
++		      <0xf8000400 0x100>,	/* irq / SD_DMA_CTRL */
++		      <0xe8007000 0x100>,	/* hard AHB FIFO */
++		      <0xf0c00000 0x100>;	/* ATCDMAC300 */
++		reg-names = "phy", "core", "irq", "fifo", "dma";
+ 		interrupt-parent = <&plic0>;
+ 		interrupts = <18 4>;	/* PLIC source 18 = IRQ_GP8_SOURCE */
+ 		clocks = <&sd_ref_clk>;
+diff --git a/drivers/mmc/litex_mmc.c b/drivers/mmc/litex_mmc.c
+index d28f1b03..7175b141 100644
+--- a/drivers/mmc/litex_mmc.c
++++ b/drivers/mmc/litex_mmc.c
+@@ -110,6 +110,51 @@
+ #define LITEX_IRQ_PENDING	0x04
+ #define LITEX_IRQ_ENABLE	0x08
+ 
++/* --- Hard path: SD_DMA_CTRL + ATCDMAC300 + ext-AHB FIFO --- */
++#define LITEX_SD_DMA_CTRL	0x0C	/* irq bank +0x0C = 0xF800040C */
++#define SD_DMA_HARD_DMAC	BIT(0)
++#define SD_DMA_REQ_ENABLE	BIT(1)
++#define SD_DMA_CLEAR		BIT(2)
++#define SD_DMA_ERR_CLEAR	BIT(3)
++#define SD_DMA_ERR		BIT(3)
++
++#define ATC_CH_BASE		0x40
++#define ATC_CH_STRIDE		0x20
++#define ATC_CH_CTL		0x00
++#define ATC_CH_SIZE		0x04
++#define ATC_CH_ABORT		0x24
++#define ATC_CH_EN		0x34
++#define ATC_ID			0x00
++#define ATC_CFG			0x10
++#define ATC_CH_SRC_LO		0x08
++#define ATC_CH_SRC_HI		0x0c
++#define ATC_CH_DST_LO		0x10
++#define ATC_CH_DST_HI		0x14
++#define ATC_CH_LLP_LO		0x18
++#define ATC_CH_LLP_HI		0x1c
++#define ATC_INT_STA		0x30
++#define ATC_TC(ch)		(BIT(16) << (ch))
++#define ATC_ERR(ch)		(BIT(0) << (ch))
++#define ATC_ABT(ch)		(BIT(8) << (ch))
++
++#define ATC_SRC_WIDTH_32	(2U << 21)
++#define ATC_DST_WIDTH_32	(2U << 18)
++#define ATC_SRC_INC		(0U << 14)
++#define ATC_SRC_FIX		(2U << 14)
++#define ATC_DST_INC		(0U << 12)
++#define ATC_DST_FIX		(2U << 12)
++#define ATC_SRC_HS		BIT(17)
++#define ATC_DST_HS		BIT(16)
++#define ATC_SRC_REQ(n)		(((n) & 0xfU) << 8)
++#define ATC_DST_REQ(n)		(((n) & 0xfU) << 4)
++#define ATC_EN			BIT(0)
++
++#define LITEX_SD_TX_CH		4
++#define LITEX_SD_RX_CH		5
++/* PL external DMA_REQ[4]/[5] map to ATCDMAC request selectors 11/12. */
++#define LITEX_SD_TX_SEL		11
++#define LITEX_SD_RX_SEL		12
++
+ /* Command packet fields written to LITEX_CORE_CMDCMD. */
+ #define SD_CTL_DATA_XFER_NONE	0
+ #define SD_CTL_DATA_XFER_READ	1
+@@ -160,6 +205,9 @@ struct litex_mmc_priv {
+ 	void __iomem *sdreader;
+ 	void __iomem *sdwriter;
+ 	void __iomem *sdirq;
++	void __iomem *sdfifo;	/* ext-AHB FIFO window (hard path) */
++	void __iomem *sddma;	/* ATCDMAC300 (hard path) */
++	bool hard_path;
+ 
+ 	unsigned int ref_clk;
+ 	unsigned int sd_clk;
+@@ -169,8 +217,12 @@ struct litex_mmc_priv {
+ 
+ 	bool is_bus_width_set;
+ 	bool app_cmd;
++	bool dead;
++	bool last_cd;
+ };
+ 
++static int litex_mmc_core_recover(struct litex_mmc_priv *priv);
++
+ /*
+  * Poll a LiteX 8-bit event register until @mask is set or the timeout expires.
+  * Replaces Linux readx_poll_timeout(litex_read8, ...).
+@@ -194,11 +246,6 @@ static int litex_mmc_poll8_ms(void __iomem *reg, u8 mask, u8 *evtp,
+ 	}
+ }
+ 
+-static int litex_mmc_poll8(void __iomem *reg, u8 mask, u8 *evtp)
+-{
+-	return litex_mmc_poll8_ms(reg, mask, evtp, SD_TIMEOUT_MS);
+-}
+-
+ /* Mirror of Linux litex_mmc_sdcard_wait_done(). */
+ static int litex_mmc_wait_done_ms(void __iomem *reg, u8 *evtp,
+ 				  unsigned int timeout_ms)
+@@ -221,9 +268,46 @@ static int litex_mmc_wait_done_ms(void __iomem *reg, u8 *evtp,
+ 	return -EINVAL;
+ }
+ 
+-static int litex_mmc_wait_done(void __iomem *reg, u8 *evtp)
++/*
++ * The LiteSD core has no software reset.  A new CMDSND write is accepted only
++ * while its command FSM is idle; otherwise the write is silently dropped and
++ * the live CMDEVT/DATEVT levels still describe the previous command.  Both
++ * DONE bits are set in the idle state (the core also sets them after a
++ * timeout).
++ */
++static int litex_mmc_core_idle(struct litex_mmc_priv *priv,
++			       unsigned int timeout_ms)
+ {
+-	return litex_mmc_wait_done_ms(reg, evtp, SD_TIMEOUT_MS);
++	ulong start = get_timer(0);
++	u8 cmd_evt, data_evt;
++
++	for (;;) {
++		cmd_evt = litex_read8(priv->sdcore + LITEX_CORE_CMDEVT);
++		data_evt = litex_read8(priv->sdcore + LITEX_CORE_DATEVT);
++		if ((cmd_evt & SD_BIT_DONE) && (data_evt & SD_BIT_DONE))
++			return 0;
++		if (get_timer(start) >= timeout_ms) {
++			log_err("litex_mmc: core busy cmdevt=0x%02x datevt=0x%02x\n",
++				cmd_evt, data_evt);
++			return -ETIMEDOUT;
++		}
++		udelay(SD_SLEEP_US);
++	}
++}
++
++static unsigned int litex_mmc_cmd_budget_ms(u8 response_len, u8 transfer)
++{
++	/* Data commands include the whole per-block data/busy phase in CMDEVT.
++	 * R1b (CMD12) waits for DAT0 release, bounded inside the core by 100M
++	 * hclk/sys_clk cycles (~1 s at 100 MHz).  The old 20 ms budget
++	 * abandoned both while the core was still busy, so every following
++	 * command was dropped.
++	 */
++	if (transfer != SD_CTL_DATA_XFER_NONE)
++		return SD_DATA_TIMEOUT_MS;
++	if (response_len == SD_CTL_RESP_SHORT_BUSY)
++		return SD_DATA_TIMEOUT_MS;
++	return SD_TIMEOUT_MS;
+ }
+ 
+ /* Mirror of Linux litex_mmc_setclk(). */
+@@ -250,18 +334,33 @@ static int litex_mmc_send_cmd_raw(struct litex_mmc_priv *priv, u8 opcode,
+ {
+ 	int ret;
+ 
++	/* Never write CMDSND into a busy core: the strobe would be dropped and
++	 * a later poll could consume the previous command's stale event.
++	 */
++	ret = litex_mmc_core_idle(priv, SD_DATA_TIMEOUT_MS);
++	if (ret) {
++		log_err("litex_mmc: cmd %u not issued; core never idle (%d)\n",
++			opcode, ret);
++		(void)litex_mmc_core_recover(priv);
++		priv->dead = true;
++		return -EIO;
++	}
++
+ 	litex_write32(priv->sdcore + LITEX_CORE_CMDARG, arg);
+ 	litex_write32(priv->sdcore + LITEX_CORE_CMDCMD,
+ 		      (u32)opcode << 8 | (u32)transfer << 5 | response_len);
+ 	litex_write8(priv->sdcore + LITEX_CORE_CMDSND, 1);
+ 
+-	/* r33: data commands need a budget that covers the whole multi-block
+-	 * data phase (per-block CRC token + card busy); others keep 20 ms. */
+ 	ret = litex_mmc_wait_done_ms(priv->sdcore + LITEX_CORE_CMDEVT, NULL,
+-			(transfer != SD_CTL_DATA_XFER_NONE) ?
+-			SD_DATA_TIMEOUT_MS : SD_TIMEOUT_MS);
++			litex_mmc_cmd_budget_ms(response_len, transfer));
+ 	if (ret) {
+ 		log_err("litex_mmc: cmd %u error %d\n", opcode, ret);
++		if (litex_mmc_core_recover(priv) ||
++		    litex_mmc_core_idle(priv, SD_DATA_TIMEOUT_MS)) {
++			log_err("litex_mmc: cmd %u recovery failed\n", opcode);
++			priv->dead = true;
++			return -EIO;
++		}
+ 		return ret;
+ 	}
+ 
+@@ -351,6 +450,246 @@ static u8 litex_mmc_response_len(const struct mmc_cmd *cmd)
+  * block layer normally passes a dedicated, cache-line-friendly bounce buffer;
+  * if that ever changes, add an aligned bounce buffer here.
+  */
++/*
++ * Hard path: the no-LiteSD-DMA fabric exposes a 16-word AHB FIFO at
++ * 0xE8007000/0xE8007004 and requests ATCDMAC300 channels 4 (TX) / 5 (RX).
++ * The driver programs a single-block DMAC transfer directly; no Linux DMA
++ * engine or descriptor API is involved.
++ */
++static int litex_mmc_hard_dma_stop(struct litex_mmc_priv *priv)
++{
++	u32 ch, ctrl, sta = 0;
++	int ret = 0;
++	void __iomem *base;
++
++	for (ch = LITEX_SD_TX_CH; ch <= LITEX_SD_RX_CH; ch++) {
++		base = (u8 __iomem *)priv->sddma + ATC_CH_BASE +
++		       ch * ATC_CH_STRIDE;
++		ctrl = litex_read32(base + ATC_CH_CTL);
++		if (ctrl & ATC_EN) {
++			ulong start = get_timer(0);
++
++			litex_write32(priv->sddma + ATC_CH_ABORT, BIT(ch));
++			litex_write32(base + ATC_CH_CTL, ctrl & ~ATC_EN);
++			for (;;) {
++				if (!(litex_read32(priv->sddma + ATC_CH_EN) &
++				      BIT(ch)))
++					break;
++				if (get_timer(start) >= 10) {
++					log_err("litex_mmc: DMAC ch%u abort timeout\n", ch);
++					ret = -ETIMEDOUT;
++					break;
++				}
++				udelay(10);
++			}
++		}
++		sta |= ATC_TC(ch) | ATC_ERR(ch) | ATC_ABT(ch);
++	}
++	litex_write32(priv->sddma + ATC_INT_STA, sta);
++	return ret;
++}
++
++static int litex_mmc_hard_dma_abort(struct litex_mmc_priv *priv)
++{
++	int ret = litex_mmc_hard_dma_stop(priv);
++
++	if (ret)
++		log_err("litex_mmc: DMAC abort did not quiesce\n");
++	/* CLEAR and ERR_CLEAR are separate because CLEAR has priority in the
++	 * FIFO synchronizer; a combined write would not clear a sticky error.
++	 */
++	litex_write32(priv->sdirq + LITEX_SD_DMA_CTRL, SD_DMA_CLEAR);
++	udelay(2);
++	litex_write32(priv->sdirq + LITEX_SD_DMA_CTRL, 0);
++	udelay(2);
++	litex_write32(priv->sdirq + LITEX_SD_DMA_CTRL, SD_DMA_ERR_CLEAR);
++	udelay(2);
++	litex_write32(priv->sdirq + LITEX_SD_DMA_CTRL, 0);
++	return ret;
++}
++
++static int litex_mmc_core_recover(struct litex_mmc_priv *priv)
++{
++	int ret = 0;
++
++	if (priv->hard_path) {
++		ret = litex_mmc_hard_dma_abort(priv);
++	} else {
++		/* Disable both legacy DMA bus masters before re-issuing a
++		 * command.  The reader/writer engines have no reset either.
++		 */
++		litex_write8(priv->sdreader + LITEX_BLK2MEM_ENA, 0);
++		litex_write8(priv->sdwriter + LITEX_MEM2BLK_ENA, 0);
++	}
++	priv->is_bus_width_set = false;
++	priv->app_cmd = false;
++	return ret;
++}
++
++/*
++ * Try to bring a latched-dead host back only when the core is idle and the
++ * card is present again.  A still-wedged core keeps the latch.
++ */
++static int litex_mmc_revive(struct litex_mmc_priv *priv)
++{
++	int ret;
++
++	/* Stop the DMAC even if the card is absent or the core is still busy;
++	 * a stale channel must not outlive the dead latch.
++	 */
++	ret = litex_mmc_core_recover(priv);
++	if (ret) {
++		log_err("litex_mmc: cannot revive; DMAC still active (%d)\n",
++			ret);
++		return ret;
++	}
++	ret = litex_mmc_core_idle(priv, SD_DATA_TIMEOUT_MS);
++	if (ret)
++		return ret;
++	if (litex_read8(priv->sdphy + LITEX_PHY_CARDDETECT))
++		return -ENOMEDIUM;
++	priv->dead = false;
++	return 0;
++}
++
++static int litex_mmc_hard_dma_start(struct litex_mmc_priv *priv,
++				    struct mmc_data *data, u8 *transfer)
++{
++	unsigned int len = data->blocks * data->blocksize;
++	u32 ch, ctrl, src, dst, fifo;
++	void __iomem *base;
++	bool read = !!(data->flags & MMC_DATA_READ);
++
++	if (!len || (len & 3U) ||
++	    ((data->flags & (MMC_DATA_READ | MMC_DATA_WRITE)) == 0) ||
++	    ((data->flags & (MMC_DATA_READ | MMC_DATA_WRITE)) ==
++	     (MMC_DATA_READ | MMC_DATA_WRITE)))
++		return -EINVAL;
++
++	fifo = (u32)virt_to_phys(priv->sdfifo);
++	if (read) {
++		ch = LITEX_SD_RX_CH;
++		src = fifo + 0x4;
++		dst = (u32)virt_to_phys(data->dest);
++		if (dst & 3U)
++			return -EINVAL;
++		ctrl = ATC_SRC_WIDTH_32 | ATC_DST_WIDTH_32 |
++		       ATC_SRC_FIX | ATC_DST_INC | ATC_SRC_HS |
++		       ATC_SRC_REQ(LITEX_SD_RX_SEL) | ATC_EN;
++		invalidate_dcache_range((ulong)data->dest,
++					(ulong)data->dest + len);
++		*transfer = SD_CTL_DATA_XFER_READ;
++	} else {
++		ch = LITEX_SD_TX_CH;
++		if (data->blocksize != 512)
++			return -EINVAL;
++		src = (u32)virt_to_phys((void *)data->src);
++		dst = fifo;
++		if (src & 3U)
++			return -EINVAL;
++		ctrl = ATC_SRC_WIDTH_32 | ATC_DST_WIDTH_32 |
++		       ATC_SRC_INC | ATC_DST_FIX | ATC_DST_HS |
++		       ATC_DST_REQ(LITEX_SD_TX_SEL) | ATC_EN;
++		flush_dcache_range((ulong)data->src,
++				   (ulong)data->src + len);
++		*transfer = SD_CTL_DATA_XFER_WRITE;
++	}
++
++	/* The FIFO's block_bytes is sampled from these core registers.  Set the
++	 * geometry before arming the channel; after a 512-byte write, a short
++	 * CMD51/CMD6 read must not inherit the previous 512-byte block length.
++	 */
++	litex_write16(priv->sdcore + LITEX_CORE_BLKLEN, data->blocksize);
++	litex_write32(priv->sdcore + LITEX_CORE_BLKCNT, data->blocks);
++
++	if (litex_mmc_hard_dma_stop(priv)) {
++		log_err("litex_mmc: hard start stop failed\n");
++		litex_mmc_hard_dma_abort(priv);
++		litex_write32(priv->sdirq + LITEX_SD_DMA_CTRL, 0);
++		return -EIO;
++	}
++	/* Quiesce first, then clear with REQ_ENABLE=0. */
++	litex_write32(priv->sdirq + LITEX_SD_DMA_CTRL, SD_DMA_CLEAR);
++	udelay(2);
++	litex_write32(priv->sdirq + LITEX_SD_DMA_CTRL, 0);
++	udelay(2);
++	litex_write32(priv->sdirq + LITEX_SD_DMA_CTRL, SD_DMA_ERR_CLEAR);
++	udelay(2);
++	litex_write32(priv->sdirq + LITEX_SD_DMA_CTRL, 0);
++	udelay(2);
++	litex_write32(priv->sdirq + LITEX_SD_DMA_CTRL,
++		      SD_DMA_HARD_DMAC | SD_DMA_REQ_ENABLE);
++
++	base = (u8 __iomem *)priv->sddma + ATC_CH_BASE + ch * ATC_CH_STRIDE;
++	litex_write32(base + ATC_CH_CTL, 0);
++	litex_write32(base + ATC_CH_SIZE, len / 4);
++	litex_write32(base + ATC_CH_SRC_LO, src);
++	litex_write32(base + ATC_CH_SRC_HI, 0);
++	litex_write32(base + ATC_CH_DST_LO, dst);
++	litex_write32(base + ATC_CH_DST_HI, 0);
++	litex_write32(base + ATC_CH_LLP_LO, 0);
++	litex_write32(base + ATC_CH_LLP_HI, 0);
++	litex_write32(priv->sddma + ATC_INT_STA,
++		      ATC_TC(ch) | ATC_ERR(ch) | ATC_ABT(ch));
++	litex_write32(base + ATC_CH_CTL, ctrl);
++	{
++		u32 dma_ctl = litex_read32(priv->sdirq + LITEX_SD_DMA_CTRL);
++
++		if ((dma_ctl & (SD_DMA_HARD_DMAC | SD_DMA_REQ_ENABLE)) !=
++		    (SD_DMA_HARD_DMAC | SD_DMA_REQ_ENABLE) ||
++		    (dma_ctl & SD_DMA_ERR)) {
++			log_err("litex_mmc: hard enable readback 0x%08x\n", dma_ctl);
++			litex_mmc_hard_dma_abort(priv);
++			return -EIO;
++		}
++	}
++
++	return 0;
++}
++
++static int litex_mmc_hard_dma_wait(struct litex_mmc_priv *priv,
++				   struct mmc_data *data, u8 transfer)
++{
++	unsigned int len = data->blocks * data->blocksize;
++	u32 ch = (transfer == SD_CTL_DATA_XFER_READ) ?
++		 LITEX_SD_RX_CH : LITEX_SD_TX_CH;
++	ulong start = get_timer(0);
++	u32 sta;
++
++	for (;;) {
++		sta = litex_read32(priv->sddma + ATC_INT_STA);
++		if (sta & ATC_TC(ch))
++			break;
++		if (sta & (ATC_ERR(ch) | ATC_ABT(ch))) {
++			log_err("litex_mmc: DMAC error sta=0x%x\n", sta);
++			litex_mmc_hard_dma_abort(priv);
++			return -EIO;
++		}
++		if (get_timer(start) >= SD_DATA_TIMEOUT_MS) {
++			log_err("litex_mmc: DMAC timeout sta=0x%x\n", sta);
++			litex_mmc_hard_dma_abort(priv);
++			return -ETIMEDOUT;
++		}
++		udelay(SD_SLEEP_US);
++	}
++
++	litex_write32(priv->sddma + ATC_INT_STA, ATC_TC(ch));
++	if (litex_read32(priv->sdirq + LITEX_SD_DMA_CTRL) & SD_DMA_ERR) {
++		log_err("litex_mmc: FIFO ERR at hard completion\n");
++		litex_mmc_hard_dma_abort(priv);
++		return -EIO;
++	}
++	if (litex_mmc_hard_dma_stop(priv)) {
++		log_err("litex_mmc: hard completion stop failed\n");
++		return -EIO;
++	}
++
++	if (transfer == SD_CTL_DATA_XFER_READ)
++		invalidate_dcache_range((ulong)data->dest,
++					(ulong)data->dest + len);
++	return 0;
++}
++
+ static int litex_mmc_do_dma(struct litex_mmc_priv *priv, struct mmc_data *data,
+ 			    u8 *transfer)
+ {
+@@ -360,6 +699,9 @@ static int litex_mmc_do_dma(struct litex_mmc_priv *priv, struct mmc_data *data,
+ 	if (!len)
+ 		return -EINVAL;
+ 
++	if (priv->hard_path)
++		return litex_mmc_hard_dma_start(priv, data, transfer);
++
+ 	if (data->flags & MMC_DATA_READ) {
+ 		dma = (u64)virt_to_phys(data->dest);
+ 		/* Drop stale dirty lines before the DMA overwrites the buffer. */
+@@ -404,8 +746,29 @@ static int litex_mmc_send_cmd(struct udevice *dev, struct mmc_cmd *cmd,
+ 	unsigned int retries = LITEX_MMC_CMD_RETRIES;
+ 	int ret;
+ 
+-	if (!litex_mmc_card_present(priv))
++	if (!litex_mmc_card_present(priv)) {
++		priv->last_cd = false;
++		if (priv->dead)
++			(void)litex_mmc_revive(priv);
+ 		return -ENOMEDIUM;
++	}
++	priv->last_cd = true;
++	if (priv->dead) {
++		ret = litex_mmc_revive(priv);
++		if (ret)
++			return -EIO;
++	}
++
++	/* DMA must not be armed while the core is still busy from a previous
++	 * command, because that transfer would never be consumed.
++	 */
++	ret = litex_mmc_core_idle(priv, SD_DATA_TIMEOUT_MS);
++	if (ret) {
++		log_err("litex_mmc: cmd %u cannot start; core busy\n",
++			cmd->cmdidx);
++		priv->dead = true;
++		return -EIO;
++	}
+ 
+ 	if (data) {
+ 		ret = litex_mmc_set_bus_width(priv);
+@@ -413,21 +776,34 @@ static int litex_mmc_send_cmd(struct udevice *dev, struct mmc_cmd *cmd,
+ 			return ret;
+ 
+ 		ret = litex_mmc_do_dma(priv, data, &transfer);
+-		if (ret)
++		if (ret) {
++			if ((ret == -EIO || ret == -ETIMEDOUT) &&
++			    (litex_mmc_core_recover(priv) ||
++			     litex_mmc_core_idle(priv, SD_DATA_TIMEOUT_MS)))
++				priv->dead = true;
+ 			return ret;
++		}
+ 	}
+ 
+-	/* r33: no mid-flight re-issue for data commands (it cannot re-arm the
+-	 * in-flight transfer and only delays the wait; the long first budget
+-	 * above covers the honest duration). */
+-	if (transfer != SD_CTL_DATA_XFER_NONE)
++	/* r33: no mid-flight re-issue for data commands.  R1b (CMD12) is also
++	 * one-shot: U-Boot does not verify the card state, and a late completion
++	 * from the first attempt can be mistaken for a retry.
++	 */
++	if (transfer != SD_CTL_DATA_XFER_NONE ||
++	    response_len == SD_CTL_RESP_SHORT_BUSY)
+ 		retries = 0;
+ 	do {
+ 		ret = litex_mmc_send_cmd_raw(priv, cmd->cmdidx, cmd->cmdarg,
+ 					     response_len, transfer);
+-	} while (ret && retries-- > 0);
++		if (!ret || priv->dead)
++			break;
++	} while (retries-- > 0);
+ 
+ 	if (ret) {
++		/* send_cmd_raw() already aborted/waited on any command
++		 * timeout.  Repeating the abort here can turn a successful
++		 * first recovery into a false permanent dead latch.
++		 */
+ 		priv->is_bus_width_set = false;
+ 		return ret;
+ 	}
+@@ -445,10 +821,24 @@ static int litex_mmc_send_cmd(struct udevice *dev, struct mmc_cmd *cmd,
+ 	if (transfer == SD_CTL_DATA_XFER_NONE)
+ 		return 0;
+ 
+-	ret = litex_mmc_wait_done(priv->sdcore + LITEX_CORE_DATEVT, NULL);
++	ret = litex_mmc_wait_done_ms(priv->sdcore + LITEX_CORE_DATEVT, NULL,
++				     SD_DATA_TIMEOUT_MS);
+ 	if (ret) {
+ 		log_err("litex_mmc: data xfer (cmd %u) error %d\n",
+ 			cmd->cmdidx, ret);
++		if (litex_mmc_core_recover(priv) ||
++		    litex_mmc_core_idle(priv, SD_DATA_TIMEOUT_MS))
++			priv->dead = true;
++		return ret;
++	}
++
++	if (priv->hard_path) {
++		ret = litex_mmc_hard_dma_wait(priv, data, transfer);
++		if (ret) {
++			if (litex_mmc_core_recover(priv) ||
++			    litex_mmc_core_idle(priv, SD_DATA_TIMEOUT_MS))
++				priv->dead = true;
++		}
+ 		return ret;
+ 	}
+ 
+@@ -458,10 +848,13 @@ static int litex_mmc_send_cmd(struct udevice *dev, struct mmc_cmd *cmd,
+ 			priv->sdreader + LITEX_BLK2MEM_DONE :
+ 			priv->sdwriter + LITEX_MEM2BLK_DONE;
+ 
+-		ret = litex_mmc_poll8(done, SD_BIT_DONE, NULL);
++		ret = litex_mmc_poll8_ms(done, SD_BIT_DONE, NULL, SD_DATA_TIMEOUT_MS);
+ 	}
+ 	if (ret) {
+ 		log_err("litex_mmc: DMA (cmd %u) timeout\n", cmd->cmdidx);
++		if (litex_mmc_core_recover(priv) ||
++		    litex_mmc_core_idle(priv, SD_DATA_TIMEOUT_MS))
++			priv->dead = true;
+ 		return ret;
+ 	}
+ 
+@@ -508,14 +901,20 @@ static int litex_mmc_set_ios(struct udevice *dev)
+ static int litex_mmc_get_cd(struct udevice *dev)
+ {
+ 	struct litex_mmc_priv *priv = dev_get_priv(dev);
+-	int ret = !litex_read8(priv->sdphy + LITEX_PHY_CARDDETECT);
++	bool present = !litex_read8(priv->sdphy + LITEX_PHY_CARDDETECT);
+ 
+-	if (ret)
+-		return ret;
+-
+-	/* Ensure the bus width is re-armed on (re)insertion. */
+-	priv->is_bus_width_set = false;
+-	return 0;
++	if (present && !priv->last_cd) {
++		/* A real absent -> present transition starts a fresh card
++		 * session.  Quiesce the DMAC before clearing a dead latch; a
++		 * still-wedged core keeps the latch.
++		 */
++		priv->is_bus_width_set = false;
++		priv->app_cmd = false;
++		if (priv->dead)
++			(void)litex_mmc_revive(priv);
++	}
++	priv->last_cd = present;
++	return present ? 1 : 0;
+ }
+ 
+ static const struct dm_mmc_ops litex_mmc_ops = {
+@@ -530,16 +929,36 @@ static int litex_mmc_of_to_plat(struct udevice *dev)
+ 
+ 	priv->sdphy = dev_remap_addr_name(dev, "phy");
+ 	priv->sdcore = dev_remap_addr_name(dev, "core");
+-	priv->sdreader = dev_remap_addr_name(dev, "reader");
+-	priv->sdwriter = dev_remap_addr_name(dev, "writer");
+ 	priv->sdirq = dev_remap_addr_name(dev, "irq");
++	priv->sdfifo = dev_remap_addr_name(dev, "fifo");
++	priv->sddma = dev_remap_addr_name(dev, "dma");
+ 
+-	if (!priv->sdphy || !priv->sdcore || !priv->sdreader ||
+-	    !priv->sdwriter || !priv->sdirq) {
+-		dev_err(dev, "litex_mmc: cannot map phy/core/reader/writer/irq\n");
++	if (!priv->sdphy || !priv->sdcore || !priv->sdirq) {
++		dev_err(dev, "litex_mmc: cannot map phy/core/irq\n");
+ 		return -EINVAL;
+ 	}
+ 
++	priv->hard_path = !!(priv->sdfifo && priv->sddma);
++	if (priv->hard_path) {
++		u32 id = litex_read32(priv->sddma + ATC_ID);
++		u32 cfg = litex_read32(priv->sddma + ATC_CFG);
++
++		if (((id >> 8) & 0xffffff) != 0x010230 ||
++		    (cfg & 0xf) <= LITEX_SD_RX_CH ||
++		    ((cfg >> 10) & 0x1f) <= LITEX_SD_RX_SEL) {
++			dev_err(dev, "litex_mmc: DMAC id/cfg 0x%08x/0x%08x invalid\n",
++				id, cfg);
++			return -ENODEV;
++		}
++	} else {
++		priv->sdreader = dev_remap_addr_name(dev, "reader");
++		priv->sdwriter = dev_remap_addr_name(dev, "writer");
++		if (!priv->sdreader || !priv->sdwriter) {
++			dev_err(dev, "litex_mmc: no fifo/dma or reader/writer regions\n");
++			return -EINVAL;
++		}
++	}
++
+ 	priv->ref_clk = LITEX_MMC_DEFAULT_REF_CLK;
+ #if CONFIG_IS_ENABLED(CLK)
+ 	{
+@@ -552,6 +971,8 @@ static int litex_mmc_of_to_plat(struct udevice *dev)
+ 	priv->sd_clk = 0;
+ 	priv->is_bus_width_set = false;
+ 	priv->app_cmd = false;
++	priv->dead = false;
++	priv->last_cd = false;
+ 
+ 	return 0;
+ }
+@@ -579,9 +1000,17 @@ static int litex_mmc_probe(struct udevice *dev)
+ 
+ 	upriv->mmc = &plat->mmc;
+ 
+-	/* Ensure both DMA bus masters are disabled until a transfer. */
+-	litex_write8(priv->sdreader + LITEX_BLK2MEM_ENA, 0);
+-	litex_write8(priv->sdwriter + LITEX_MEM2BLK_ENA, 0);
++	if (priv->hard_path) {
++		if (litex_mmc_hard_dma_stop(priv)) {
++			dev_err(dev, "litex_mmc: DMAC stop failed at probe\n");
++			return -EIO;
++		}
++		litex_write32(priv->sdirq + LITEX_SD_DMA_CTRL, 0);
++	} else {
++		/* Ensure both legacy DMA bus masters are disabled. */
++		litex_write8(priv->sdreader + LITEX_BLK2MEM_ENA, 0);
++		litex_write8(priv->sdwriter + LITEX_MEM2BLK_ENA, 0);
++	}
+ 
+ 	return 0;
+ }
+-- 
+2.56.1
+

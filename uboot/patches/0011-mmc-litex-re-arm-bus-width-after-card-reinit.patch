@@ -1,0 +1,49 @@
+From 489ac19e0ec1c1126146552d980e39e51ca4c6ca Mon Sep 17 00:00:00 2001
+From: AE350 maintainers <ae350@localhost>
+Date: Sun, 22 Nov 2026 02:22:59 +0900
+Subject: [PATCH 11/12] mmc: litex: re-arm bus width after card reinit
+
+---
+ drivers/mmc/litex_mmc.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/drivers/mmc/litex_mmc.c b/drivers/mmc/litex_mmc.c
+index 7175b141..e4a17957 100644
+--- a/drivers/mmc/litex_mmc.c
++++ b/drivers/mmc/litex_mmc.c
+@@ -398,6 +398,12 @@ static int litex_mmc_send_set_bus_w_cmd(struct litex_mmc_priv *priv, u32 width)
+ 				      SD_CTL_DATA_XFER_NONE);
+ }
+ 
++static void litex_mmc_reset_bus_width(struct litex_mmc_priv *priv)
++{
++	priv->is_bus_width_set = false;
++	priv->app_cmd = false;
++}
++
+ /* Mirror of Linux litex_mmc_set_bus_width() (lines 202-233). */
+ static int litex_mmc_set_bus_width(struct litex_mmc_priv *priv)
+ {
+@@ -746,6 +752,9 @@ static int litex_mmc_send_cmd(struct udevice *dev, struct mmc_cmd *cmd,
+ 	unsigned int retries = LITEX_MMC_CMD_RETRIES;
+ 	int ret;
+ 
++	if (cmd->cmdidx == MMC_CMD_GO_IDLE_STATE)
++		litex_mmc_reset_bus_width(priv);
++
+ 	if (!litex_mmc_card_present(priv)) {
+ 		priv->last_cd = false;
+ 		if (priv->dead)
+@@ -888,6 +897,9 @@ static int litex_mmc_set_ios(struct udevice *dev)
+ 	struct litex_mmc_priv *priv = dev_get_priv(dev);
+ 	struct mmc *mmc = &plat->mmc;
+ 
++	if (mmc->bus_width == 1)
++		litex_mmc_reset_bus_width(priv);
++
+ 	/*
+ 	 * LiteSDCard only supports 4-bit bus width; ignore mmc->bus_width and
+ 	 * only track the clock, as the Linux driver does.
+-- 
+2.56.1
+

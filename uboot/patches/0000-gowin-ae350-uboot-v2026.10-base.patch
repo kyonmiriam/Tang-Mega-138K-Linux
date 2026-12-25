@@ -1,0 +1,3324 @@
+--- a/arch/riscv/cpu/mtrap.S
++++ b/arch/riscv/cpu/mtrap.S
+@@ -61,6 +61,20 @@
+ 	SREG x29, 29 * REGBYTES(sp)
+ 	SREG x30, 30 * REGBYTES(sp)
+ 	SREG x31, 31 * REGBYTES(sp)
++
++	/*
++	 * CRASH-BOX instrumentation (2026-10-13, "rev5"): hand this trap
++	 * entry to C before the CSRs can be overwritten by any later nested
++	 * trap (the r27 evidence-loss mode).  a0-a3 hold no live state here:
++	 * their originals are already saved in the frame above, and they are
++	 * loaded from the CSRs again right before handle_trap().
++	 */
++	csrr a0, MODE_PREFIX(cause)
++	csrr a1, MODE_PREFIX(epc)
++	csrr a2, MODE_PREFIX(tval)
++	mv a3, sp
++	jal trap_box_record
++
+ 	csrr a0, MODE_PREFIX(cause)
+ 	csrr a1, MODE_PREFIX(epc)
+ 	csrr a2, MODE_PREFIX(tval)
+--- a/arch/riscv/cpu/start.S
++++ b/arch/riscv/cpu/start.S
+@@ -149,10 +149,19 @@
+ 	 * Pick hart to initialize global data and run U-Boot. The other harts
+ 	 * wait for initialization to complete.
+ 	 */
++	/* H1 NOLOTTERY (hart0-only DDR bring-up, SMP deferred): bypass ALL AMO
++	 * on the AMO-hanging DDR bridge. Non-zero harts park in
++	 * secondary_hart_loop (WFI, no AMO); hart0 emulates lottery win
++	 * (s2=0) and falls into the existing winner path. */
++	bnez	tp, secondary_hart_loop
++	li	s2, 0
++	j	nolottery_lottery_done
++
+ 	la	t0, hart_lottery
+ 	li	t1, 1
+ 	amoswap.w s2, t1, 0(t0)
+ 	bnez	s2, wait_for_gd_init
++nolottery_lottery_done:
+ #else
+ 	/*
+ 	 * FIXME: gp is set before it is initialized. If an XIP U-Boot ever
+@@ -175,10 +184,13 @@
+ 	SREG	tp, GD_BOOT_HART(gp)
+ 
+ #if !CONFIG_IS_ENABLED(XIP)
++	/* H1 NOLOTTERY: skip available_harts_lock release AMO (no DDR AMO). */
++	j	nolottery_avail_done
+ #ifdef CONFIG_AVAILABLE_HARTS
+ 	la	t0, available_harts_lock
+ 	amoswap.w.rl zero, zero, 0(t0)
+ #endif
++nolottery_avail_done:
+ 
+ wait_for_gd_init:
+ 	/*
+@@ -187,6 +199,8 @@
+ 	 * harts' global data pointers gets set here.
+ 	 */
+ 	mv	gp, s0
++	/* H1 NOLOTTERY: skip available_harts spin/mask AMOs (no DDR AMO). */
++	j	nolottery_spin_done
+ #ifdef CONFIG_AVAILABLE_HARTS
+ 	la	t0, available_harts_lock
+ 	li	t1, 1
+@@ -202,6 +216,7 @@
+ 
+ 	amoswap.w.rl zero, zero, 0(t0)
+ #endif
++nolottery_spin_done:
+ 
+ 	/*
+ 	 * Continue on hart lottery winner, others branch to
+--- a/arch/riscv/dts/ae350_32.dts
++++ b/arch/riscv/dts/ae350_32.dts
+@@ -14,6 +14,7 @@
+ 	aliases {
+ 		uart0 = &serial0;
+ 		spi0 = &spi;
++		mmc0 = &sdmmc;	/* Gate-E: the only MMC node (LiteSDCard @ APB) */
+ 	};
+ 
+ 	chosen {
+@@ -24,7 +25,7 @@
+ 	cpus {
+ 		#address-cells = <1>;
+ 		#size-cells = <0>;
+-		timebase-frequency = <60000000>;
++		timebase-frequency = <100000000>;
+ 		CPU0: cpu@0 {
+ 			device_type = "cpu";
+ 			reg = <0>;
+@@ -34,7 +35,7 @@
+ 			riscv,priv-major = <1>;
+ 			riscv,priv-minor = <10>;
+ 			mmu-type = "riscv,sv32";
+-			clock-frequency = <60000000>;
++			clock-frequency = <800000000>;
+ 			i-cache-size = <0x8000>;
+ 			i-cache-line-size = <32>;
+ 			d-cache-size = <0x8000>;
+@@ -46,69 +47,6 @@
+ 				compatible = "riscv,cpu-intc";
+ 			};
+ 		};
+-		CPU1: cpu@1 {
+-			device_type = "cpu";
+-			reg = <1>;
+-			status = "okay";
+-			compatible = "riscv";
+-			riscv,isa = "rv32imafdc";
+-			riscv,priv-major = <1>;
+-			riscv,priv-minor = <10>;
+-			mmu-type = "riscv,sv32";
+-			clock-frequency = <60000000>;
+-			i-cache-size = <0x8000>;
+-			i-cache-line-size = <32>;
+-			d-cache-size = <0x8000>;
+-			d-cache-line-size = <32>;
+-			next-level-cache = <&L2>;
+-			CPU1_intc: interrupt-controller {
+-				#interrupt-cells = <1>;
+-				interrupt-controller;
+-				compatible = "riscv,cpu-intc";
+-			};
+-		};
+-		CPU2: cpu@2 {
+-			device_type = "cpu";
+-			reg = <2>;
+-			status = "okay";
+-			compatible = "riscv";
+-			riscv,isa = "rv32imafdc";
+-			riscv,priv-major = <1>;
+-			riscv,priv-minor = <10>;
+-			mmu-type = "riscv,sv32";
+-			clock-frequency = <60000000>;
+-			i-cache-size = <0x8000>;
+-			i-cache-line-size = <32>;
+-			d-cache-size = <0x8000>;
+-			d-cache-line-size = <32>;
+-			next-level-cache = <&L2>;
+-			CPU2_intc: interrupt-controller {
+-				#interrupt-cells = <1>;
+-				interrupt-controller;
+-				compatible = "riscv,cpu-intc";
+-			};
+-		};
+-		CPU3: cpu@3 {
+-			device_type = "cpu";
+-			reg = <3>;
+-			status = "okay";
+-			compatible = "riscv";
+-			riscv,isa = "rv32imafdc";
+-			riscv,priv-major = <1>;
+-			riscv,priv-minor = <10>;
+-			mmu-type = "riscv,sv32";
+-			clock-frequency = <60000000>;
+-			i-cache-size = <0x8000>;
+-			i-cache-line-size = <32>;
+-			d-cache-size = <0x8000>;
+-			d-cache-line-size = <32>;
+-			next-level-cache = <&L2>;
+-			CPU3_intc: interrupt-controller {
+-				#interrupt-cells = <1>;
+-				interrupt-controller;
+-				compatible = "riscv,cpu-intc";
+-			};
+-		};
+ 	};
+ 
+ 	L2: l2-cache@e0500000 {
+@@ -128,6 +66,22 @@
+ 		reg = <0x00000000 0x40000000>;
+ 	};
+ 
++	reserved-memory {
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++		mmode_resv0@0 {
++			reg = <0x00000000 0x00500000>;
++			no-map;
++		};
++
++		monitor_resv@4000000 {
++			reg = <0x04000000 0x00010000>;
++			no-map;
++		};
++	};
++
+ 	soc {
+ 		#address-cells = <1>;
+ 		#size-cells = <1>;
+@@ -139,11 +93,8 @@
+ 			#interrupt-cells = <2>;
+ 			interrupt-controller;
+ 			reg = <0xe4000000 0x2000000>;
+-			riscv,ndev=<71>;
+-			interrupts-extended = <&CPU0_intc 11 &CPU0_intc 9
+-				&CPU1_intc 11 &CPU1_intc 9
+-				&CPU2_intc 11 &CPU2_intc 9
+-				&CPU3_intc 11 &CPU3_intc 9>;
++			riscv,ndev = <71>;
++			interrupts-extended = <&CPU0_intc 11 &CPU0_intc 9>;
+ 		};
+ 
+ 		plicsw: interrupt-controller@e6400000 {
+@@ -151,152 +102,107 @@
+ 			#interrupt-cells = <1>;
+ 			interrupt-controller;
+ 			reg = <0xe6400000 0x400000>;
+-			riscv,ndev=<2>;
+-			interrupts-extended = <&CPU0_intc 3
+-				&CPU1_intc 3
+-				&CPU2_intc 3
+-				&CPU3_intc 3>;
++			riscv,ndev = <2>;
++			interrupts-extended = <&CPU0_intc 3>;
+ 		};
+ 
+ 		plmt0@e6000000 {
+ 			compatible = "andestech,plmt0";
+-			interrupts-extended = <&CPU0_intc 7
+-				&CPU1_intc 7
+-				&CPU2_intc 7
+-				&CPU3_intc 7>;
++			interrupts-extended = <&CPU0_intc 7>;
+ 			reg = <0xe6000000 0x100000>;
+ 		};
+ 	};
+ 
+-	spiclk: virt_100mhz {
++	spiclk: spiclk {
+ 		#clock-cells = <0>;
+ 		compatible = "fixed-clock";
+-		clock-frequency = <100000000>;
++		clock-frequency = <50000000>;
+ 	};
+ 
+-	timer0: timer@f0400000 {
+-		compatible = "andestech,atcpit100";
+-		reg = <0xf0400000 0x1000>;
+-		clock-frequency = <60000000>;
+-		interrupts = <3 4>;
+-		interrupt-parent = <&plic0>;
+-	};
+ 
+ 	serial0: serial@f0300000 {
+ 		compatible = "andestech,uart16550", "ns16550a";
+ 		reg = <0xf0300000 0x1000>;
+ 		interrupts = <9 4>;
+-		clock-frequency = <19660800>;
++		clock-frequency = <100000000>;
+ 		reg-shift = <2>;
+ 		reg-offset = <32>;
+ 		no-loopback-test = <1>;
+ 		interrupt-parent = <&plic0>;
++		status = "okay";
+ 	};
+ 
+-	mac0: mac@e0100000 {
+-		compatible = "andestech,atmac100";
+-		reg = <0xe0100000 0x1000>;
+-		interrupts = <19 4>;
+-		interrupt-parent = <&plic0>;
+-	};
+ 
+-	mmc0: mmc@f0e00000 {
+-		compatible = "andestech,atfsdc010";
+-		max-frequency = <100000000>;
+-		clock-freq-min-max = <400000 100000000>;
+-		fifo-depth = <0x10>;
+-		reg = <0xf0e00000 0x1000>;
+-		interrupts = <18 4>;
+-		cap-sd-highspeed;
++	mac1: ethernet@e8000000 {
++		compatible = "litex,liteeth";
++		reg = <0xe8000000 0x800>,	/* mac    : LiteEth CSR        */
++		      <0xe8000800 0x800>,	/* mdio   : PHY CRG + MDIO CSR */
++		      <0xe8001000 0x2000>;	/* buffer : 2 RX + 2 TX slots  */
++		reg-names = "mac", "mdio", "buffer";
+ 		interrupt-parent = <&plic0>;
++		interrupts = <4 4>;	/* PLIC IRQ_GP0_SOURCE=4, level-high */
++		litex,rx-slots = <2>;
++		litex,tx-slots = <2>;
++		litex,slot-size = <0x800>;
++		local-mac-address = [ 02 00 00 00 00 01 ];
++		status = "okay";	/* B5a: LiteEth ext-AHB probe image (enable for the eth campaign) */
+ 	};
+ 
+-	dma0: dma@f0c00000 {
+-		compatible = "andestech,atcdmac300";
+-		reg = <0xf0c00000 0x1000>;
+-		interrupts = <10 4 64 4 65 4 66 4 67 4 68 4 69 4 70 4 71 4>;
+-		dma-channels = <8>;
+-		interrupt-parent = <&plic0>;
++	sd_ref_clk: sd-ref-clock {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <100000000>;
+ 	};
+ 
+-	lcd0: lcd@e0200000 {
+-		compatible = "andestech,atflcdc100";
+-		reg = <0xe0200000 0x1000>;
+-		interrupts = <20 4>;
++	sd_vmmc: regulator-sd-vmmc {
++		compatible = "regulator-fixed";
++		regulator-name = "sd-vmmc";
++		regulator-min-microvolt = <3300000>;
++		regulator-max-microvolt = <3300000>;
++		regulator-always-on;
++	};
++
++	/*
++	 * Gate-E LiteSDCard: the CSR glue stays byte-identical but now sits
++	 * behind the APB4-slave -> AHB-Lite-master bridge on the AE350
++	 * Extended APB window at 0xF8000000 (five 0x100 regions). The bridge
++	 * translates APB offset to the glue's internal 0xE8000000 window.
++	 * The andestech,atfsdc010 node at the same unit address was removed:
++	 * it is not in the SD fabric (CONFIG_FTSDC010 is off) and keeping it
++	 * would duplicate /mmc@f8000000 and collide with this node.
++	 */
++	sdmmc: mmc@f8000000 {
++		compatible = "litex,mmc";
++		reg = <0xf8000000 0x100>,	/* phy    */
++		      <0xf8000100 0x100>,	/* core   */
++		      <0xf8000200 0x100>,	/* reader */
++		      <0xf8000300 0x100>,	/* writer */
++		      <0xf8000400 0x100>;	/* irq    */
++		reg-names = "phy", "core", "reader", "writer", "irq";
+ 		interrupt-parent = <&plic0>;
++		interrupts = <18 4>;	/* PLIC source 18 = IRQ_GP8_SOURCE */
++		clocks = <&sd_ref_clk>;
++		vmmc-supply = <&sd_vmmc>;
++		bus-width = <4>;
++		max-frequency = <50000000>;
++		cap-sd-highspeed;
++		no-1-8-v;
++		status = "okay";
+ 	};
+ 
+-	smc0: smc@e0400000 {
+-		compatible = "andestech,atfsmc020";
+-		reg = <0xe0400000 0x1000>;
+-	};
+ 
+-	snd0: snd@f0d00000 {
+-		compatible = "andestech,atfac97";
+-		reg = <0xf0d00000 0x1000>;
+-		interrupts = <17 4>;
+-		interrupt-parent = <&plic0>;
+-	};
+ 
+-	pmu {
+-		compatible = "riscv,base-pmu";
+-	};
+ 
+-	virtio_mmio@fe007000 {
+-		interrupts = <0x17 0x4>;
+-		interrupt-parent = <0x2>;
+-		reg = <0xfe007000 0x1000>;
+-		compatible = "virtio,mmio";
+-	};
+ 
+-	virtio_mmio@fe006000 {
+-		interrupts = <0x16 0x4>;
+-		interrupt-parent = <0x2>;
+-		reg = <0xfe006000 0x1000>;
+-		compatible = "virtio,mmio";
+-	};
+ 
+-	virtio_mmio@fe005000 {
+-		interrupts = <0x15 0x4>;
+-		interrupt-parent = <0x2>;
+-		reg = <0xfe005000 0x1000>;
+-		compatible = "virtio,mmio";
+-	};
+ 
+-	virtio_mmio@fe004000 {
+-		interrupts = <0x14 0x4>;
+-		interrupt-parent = <0x2>;
+-		reg = <0xfe004000 0x1000>;
+-		compatible = "virtio,mmio";
+-	};
+ 
+-	virtio_mmio@fe003000 {
+-		interrupts = <0x13 0x4>;
+-		interrupt-parent = <0x2>;
+-		reg = <0xfe003000 0x1000>;
+-		compatible = "virtio,mmio";
+-	};
+ 
+-	virtio_mmio@fe002000 {
+-		interrupts = <0x12 0x4>;
+-		interrupt-parent = <0x2>;
+-		reg = <0xfe002000 0x1000>;
+-		compatible = "virtio,mmio";
+-	};
+ 
+-	virtio_mmio@fe001000 {
+-		interrupts = <0x11 0x4>;
+-		interrupt-parent = <0x2>;
+-		reg = <0xfe001000 0x1000>;
+-		compatible = "virtio,mmio";
+-	};
+ 
+-	virtio_mmio@fe000000 {
+-		interrupts = <0x10 0x4>;
+-		interrupt-parent = <0x2>;
+-		reg = <0xfe000000 0x1000>;
+-		compatible = "virtio,mmio";
+-	};
++
++
++
+ 
+ 	nor@0,0 {
+ 		#address-cells = <1>;
+@@ -307,21 +213,128 @@
+ 		device-width = <1>;
+ 	};
+ 
+-	spi: spi@f0b00000 {
++	spi: spi@f0f00000 {
+ 		compatible = "andestech,atcspi200";
+-		reg = <0xf0b00000 0x1000>;
++		reg = <0xf0f00000 0x1000>;
+ 		#address-cells = <1>;
+ 		#size-cells = <0>;
+-		num-cs = <1>;
++		num-cs = <2>;
+ 		clocks = <&spiclk>;
++		clock-frequency = <50000000>;
+ 		interrupts = <4 4>;
+ 		interrupt-parent = <&plic0>;
+-		flash@0 {
++		status = "okay";
++		andestech,cs-select-reg = <0xf8000500>;
++		ws2812b@0 {
++			compatible = "gowin,ws2812b";
++			reg = <0>;
++			spi-max-frequency = <2400000>;
++			label = "ws2812b";
++			status = "okay";
++		};
++		flash@1 {
+ 			compatible = "jedec,spi-nor";
+-			spi-max-frequency = <50000000>;
++			reg = <1>;
++			spi-max-frequency = <1000000>;
++			spi-tx-bus-width = <1>;
++			spi-rx-bus-width = <1>;
++		};
++	};
++	pmu {
++	compatible 			= "riscv,pmu";
++	riscv,event-to-mhpmevent =
++					 <0x1 0x0000 0x10>, /* CPU_CYCLES          -> Cycle count */
++					 <0x2 0x0000 0x20>, /* INSTRUCTIONS        -> Retired instruction count */
++					 <0x3 0x0000 0x41>, /* CACHE_REFERENCES    -> D-Cache access */
++					 <0x4 0x0000 0x51>, /* CACHE_MISSES        -> D-Cache miss */
++					 <0x5 0x0000 0x80>, /* BRANCH_INSTRUCTIONS -> Conditional branch instruction count */
++					 <0x6 0x0000 0x02>, /* BRANCH_MISSES       -> Misprediction of conditional branches */
++					 <0x10000 0x0000 0x61>,  /* L1D_READ_ACCESS  -> D-Cache load access */
++					 <0x10001 0x0000 0x71>,  /* L1D_READ_MISS    -> D-Cache load miss */
++					 <0x10002 0x0000 0x81>,  /* L1D_WRITE_ACCESS -> D-Cache store access */
++					 <0x10003 0x0000 0x91>,  /* L1D_WRITE_MISS   -> D-Cache store miss */
++					 <0x10008 0x0000 0x21>,  /* L1I_READ_ACCESS  -> I-Cache access */
++					 <0x10009 0x0000 0x31>;  /* L1I_READ_MISS    -> I-Cache miss */
++	riscv,event-to-mhpmcounters = <0x1 0x6 0x78>,
++							<0x10000 0x10003 0x78>,
++							<0x10008 0x10009 0x78>;
++	riscv,raw-event-to-mhpmcounters =
++						<0x0 0x10 0xffffffff 0xffffffff 0x78>, /* Cycle count */
++						<0x0 0x20 0xffffffff 0xffffffff 0x78>, /* Retired instruction count */
++						<0x0 0x30 0xffffffff 0xffffffff 0x78>, /* Integer load instruction count */
++						<0x0 0x40 0xffffffff 0xffffffff 0x78>, /* Integer store instruction count */
++						<0x0 0x50 0xffffffff 0xffffffff 0x78>, /* Atomic instruction count */
++						<0x0 0x60 0xffffffff 0xffffffff 0x78>, /* System instruction count */
++						<0x0 0x70 0xffffffff 0xffffffff 0x78>, /* Integer computational instruction count */
++						<0x0 0x80 0xffffffff 0xffffffff 0x78>, /* Conditional branch instruction count */
++						<0x0 0x90 0xffffffff 0xffffffff 0x78>, /* Taken conditional branch instruction count */
++						<0x0 0xA0 0xffffffff 0xffffffff 0x78>, /* JAL instruction count */
++						<0x0 0xB0 0xffffffff 0xffffffff 0x78>, /* JALR instruction count */
++						<0x0 0xC0 0xffffffff 0xffffffff 0x78>, /* Return instruction count */
++						<0x0 0xD0 0xffffffff 0xffffffff 0x78>, /* Control transfer instruction count */
++						<0x0 0xE0 0xffffffff 0xffffffff 0x78>, /* EXEC.IT instruction count */
++						<0x0 0xF0 0xffffffff 0xffffffff 0x78>, /* Integer multiplication instruction count */
++						<0x0 0x100 0xffffffff 0xffffffff 0x78>, /* Integer division instruction count */
++						<0x0 0x110 0xffffffff 0xffffffff 0x78>, /* Floating-point load instruction count */
++						<0x0 0x120 0xffffffff 0xffffffff 0x78>, /* Floating-point store instruction count */
++						<0x0 0x130 0xffffffff 0xffffffff 0x78>, /* Floating-point addition/subtraction instruction count */
++						<0x0 0x140 0xffffffff 0xffffffff 0x78>, /* Floating-point multiplication instruction count */
++						<0x0 0x150 0xffffffff 0xffffffff 0x78>, /* Floating-point fused multiply-add instruction count */
++						<0x0 0x160 0xffffffff 0xffffffff 0x78>, /* Floating-point division or square-root instruction count */
++						<0x0 0x170 0xffffffff 0xffffffff 0x78>, /* Other floating-point instruction count */
++						<0x0 0x180 0xffffffff 0xffffffff 0x78>, /* Integer multiplication and add/sub instruction count */
++						<0x0 0x190 0xffffffff 0xffffffff 0x78>, /* Retired operation count */
++						<0x0 0x01 0xffffffff 0xffffffff 0x78>, /* ILM access */
++						<0x0 0x11 0xffffffff 0xffffffff 0x78>, /* DLM access */
++						<0x0 0x21 0xffffffff 0xffffffff 0x78>, /* I-Cache access */
++						<0x0 0x31 0xffffffff 0xffffffff 0x78>, /* I-Cache miss */
++						<0x0 0x41 0xffffffff 0xffffffff 0x78>, /* D-Cache access */
++						<0x0 0x51 0xffffffff 0xffffffff 0x78>, /* D-Cache miss */
++						<0x0 0x61 0xffffffff 0xffffffff 0x78>, /* D-Cache load access */
++						<0x0 0x71 0xffffffff 0xffffffff 0x78>, /* D-Cache load miss */
++						<0x0 0x81 0xffffffff 0xffffffff 0x78>, /* D-Cache store access */
++						<0x0 0x91 0xffffffff 0xffffffff 0x78>, /* D-Cache store miss */
++						<0x0 0xA1 0xffffffff 0xffffffff 0x78>, /* D-Cache writeback */
++						<0x0 0xB1 0xffffffff 0xffffffff 0x78>, /* Cycles waiting for I-Cache fill data */
++						<0x0 0xC1 0xffffffff 0xffffffff 0x78>, /* Cycles waiting for D-Cache fill data */
++						<0x0 0xD1 0xffffffff 0xffffffff 0x78>, /* Uncached fetch data access from bus */
++						<0x0 0xE1 0xffffffff 0xffffffff 0x78>, /* Uncached load data access from bus */
++						<0x0 0xF1 0xffffffff 0xffffffff 0x78>, /* Cycles waiting for uncached fetch data from bus */
++						<0x0 0x101 0xffffffff 0xffffffff 0x78>, /* Cycles waiting for uncached load data from bus */
++						<0x0 0x111 0xffffffff 0xffffffff 0x78>, /* Main ITLB access */
++						<0x0 0x121 0xffffffff 0xffffffff 0x78>, /* Main ITLB miss */
++						<0x0 0x131 0xffffffff 0xffffffff 0x78>, /* Main DTLB access */
++						<0x0 0x141 0xffffffff 0xffffffff 0x78>, /* Main DTLB miss */
++						<0x0 0x151 0xffffffff 0xffffffff 0x78>, /* Cycles waiting for Main ITLB fill data */
++						<0x0 0x161 0xffffffff 0xffffffff 0x78>, /* Pipeline stall cycles caused by Main DTLB miss */
++						<0x0 0x171 0xffffffff 0xffffffff 0x78>, /* Hardware prefetch bus access */
++						<0x0 0x181 0xffffffff 0xffffffff 0x78>, /* Cycles waiting for source operand ready (rev10+) */
++						<0x0 0x02 0xffffffff 0xffffffff 0x78>, /* Misprediction of conditional branches */
++						<0x0 0x12 0xffffffff 0xffffffff 0x78>, /* Misprediction of taken conditional branches */
++						<0x0 0x22 0xffffffff 0xffffffff 0x78>; /* Misprediction of targets of Return instructions */
++		};
++	spi1: spi@f8002000 {
++		compatible = "ae350,apb-spi";
++		reg = <0xf8002000 0x1000>;
++		clock-frequency = <100000000>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++		num-cs = <2>;
++		status = "disabled";
++		ws2812b@0 {
++			compatible = "gowin,ws2812b";
+ 			reg = <0>;
+-			spi-cpol;
+-			spi-cpha;
++			spi-max-frequency = <2400000>;
++			label = "ws2812b";
++			status = "disabled";
++		};
++		flash@1 {
++			compatible = "jedec,spi-nor";
++			reg = <1>;
++			spi-max-frequency = <1000000>;
++			spi-tx-bus-width = <1>;
++			spi-rx-bus-width = <1>;
++			status = "disabled";
+ 		};
+ 	};
+ };
+--- a/arch/riscv/dts/ae350-u-boot.dtsi
++++ b/arch/riscv/dts/ae350-u-boot.dtsi
+@@ -9,24 +9,6 @@
+ 				bootph-pre-ram;
+ 			};
+ 		};
+-		CPU1: cpu@1 {
+-			bootph-pre-ram;
+-			CPU1_intc: interrupt-controller {
+-				bootph-pre-ram;
+-			};
+-		};
+-		CPU2: cpu@2 {
+-			bootph-pre-ram;
+-			CPU2_intc: interrupt-controller {
+-				bootph-pre-ram;
+-			};
+-		};
+-		CPU3: cpu@3 {
+-			bootph-pre-ram;
+-			CPU3_intc: interrupt-controller {
+-				bootph-pre-ram;
+-			};
+-		};
+ 	};
+ 
+ 	memory@0 {
+@@ -36,9 +18,6 @@
+ 	soc {
+ 		bootph-pre-ram;
+ 
+-		plicsw: interrupt-controller@e6400000 {
+-			bootph-pre-ram;
+-		};
+ 
+ 		plmt0@e6000000 {
+ 			bootph-pre-ram;
+--- a/arch/riscv/lib/interrupts.c
++++ b/arch/riscv/lib/interrupts.c
+@@ -27,6 +27,172 @@
+ 	gd->arch.resume = data;
+ }
+ 
++/*
++ * CRASH-BOX trap instrumentation ("rev6", 2026-10-14).
++ *
++ * Motivation:
++ * a transient instruction-fetch fault in the liteeth_send+0x58
++ * memcpy_toio() return window was followed by a second fetch fault on the
++ * trap vector itself, so the original mcause/mepc/tval were overwritten by
++ * hardware before any handler code ran and the printed dump lost them.
++ *
++ * mtrap.S calls trap_box_record() on every trap entry, before the CSRs are
++ * read for handle_trap().  The box keeps:
++ *   - the first exception seen (write-once): the cause/epc/tval of the
++ *     entry, mstatus/mtvec/mhartid, the entry stack pointer, and a copy of
++ *     the 32-word saved-register frame (frame word i == x<i>, i = 1..31);
++ *   - the most recent exception (updated on every entry).
++ * _exit_trap() prints the box before any other handler code runs, so the
++ * capture survives a later nested fault.  Interrupt traps are ignored
++ * (only exceptions are crash evidence).  The box lives in .bss (cleared at
++ * boot) and is armed only by interrupt_init().
++ *
++ * rev6 trap-safety (r77 E1/E2, 2026-10-14): this A25's time-family CSRs
++ * are unimplemented and trap as illegal instructions (E2: first trapping
++ * read = rdtimeh, cause=2, mtval=c8102773); rev5 additionally read
++ * cycle/time from both trap_box_arm() and trap_box_record() and re-armed
++ * from the recorder, so its first trap recursed inside the recorder and
++ * the board went silent (r75/r76).  rev6 reads no counter CSRs anywhere in
++ * this file (cycleh/cycle happen not to trap but are retired with the
++ * family), never re-arms from the recorder, and drops the cycle/time
++ * stamps; the recorder performs only plain memory accesses.  Consequence:
++ * an exception before interrupt_init() runs is not boxed (trap_box_dump()
++ * reports "unarmed"); the stock handler still prints it.
++ *
++ * This is a passive recorder: no existing success path changes behavior
++ * beyond the CRASH-BOX dump preceding the existing exception output.
++ */
++#define TRAP_BOX_MAGIC		0xc0deb0c5u
++#define TRAP_BOX_FRAME_WORDS	32	/* 32-word frame; word i == x<i> */
++
++/*
++ * U-Boot proper runs in S-mode; reading mstatus/mtvec/mhartid there is an
++ * illegal instruction and would recurse inside the trap recorder. Use the
++ * S-mode CSRs (and the single-hart index) for the proper, M-mode CSRs for
++ * the SPL recorder.
++ */
++#if CONFIG_IS_ENABLED(RISCV_MMODE)
++#define TRAP_BOX_STATUS()	csr_read(CSR_MSTATUS)
++#define TRAP_BOX_VEC()		csr_read(CSR_MTVEC)
++#define TRAP_BOX_HART()		csr_read(CSR_MHARTID)
++#else
++#define TRAP_BOX_STATUS()	csr_read(CSR_SSTATUS)
++#define TRAP_BOX_VEC()		csr_read(CSR_STVEC)
++#define TRAP_BOX_HART()		0
++#endif
++
++enum {
++	TB_MAGIC = 0,
++	TB_COUNT,
++	/* rev6: the cycle/time slots below keep the rev5 layout; no counter
++	 * CSR is read any more, so they stay zero and are not printed. */
++	TB_ARM_CYCLE_LO, TB_ARM_CYCLE_HI, TB_ARM_TIME_LO, TB_ARM_TIME_HI,
++	TB_FIRST_CAUSE, TB_FIRST_EPC, TB_FIRST_TVAL, TB_FIRST_MSTATUS,
++	TB_FIRST_MTVEC, TB_FIRST_MHARTID, TB_FIRST_SP,
++	TB_FIRST_CYCLE_LO, TB_FIRST_CYCLE_HI, TB_FIRST_TIME_LO, TB_FIRST_TIME_HI,
++	TB_LAST_CAUSE, TB_LAST_EPC, TB_LAST_TVAL, TB_LAST_MSTATUS,
++	TB_LAST_MTVEC, TB_LAST_MHARTID, TB_LAST_SP,
++	TB_LAST_CYCLE_LO, TB_LAST_CYCLE_HI, TB_LAST_TIME_LO, TB_LAST_TIME_HI,
++	TB_FIRST_REGS,
++	TB_END = TB_FIRST_REGS + TRAP_BOX_FRAME_WORDS,
++};
++
++u32 trap_box[TB_END];
++
++/* Called only from interrupt_init(); plain memory writes, no CSRs. */
++void trap_box_arm(void)
++{
++	int i;
++
++	for (i = 0; i < TB_END; i++)
++		trap_box[i] = 0;
++	trap_box[TB_MAGIC] = TRAP_BOX_MAGIC;
++}
++
++/* Called from mtrap.S trap_entry with (cause, epc, tval, sp-frame).
++ * Trap-safe by construction: reads its arguments and the caller's saved
++ * frame, writes .bss, calls nothing, and never re-arms.
++ */
++void trap_box_record(ulong cause, ulong epc, ulong tval, ulong sp)
++{
++	const u32 *frame = (const u32 *)sp;
++	int i;
++
++	if (cause & MCAUSE_INT)
++		return;		/* interrupts are not crash evidence */
++
++	if (trap_box[TB_MAGIC] != TRAP_BOX_MAGIC)
++		return;		/* armed by interrupt_init() only */
++
++	trap_box[TB_COUNT]++;
++
++	if (trap_box[TB_COUNT] == 1) {
++		trap_box[TB_FIRST_CAUSE] = (u32)cause;
++		trap_box[TB_FIRST_EPC] = (u32)epc;
++		trap_box[TB_FIRST_TVAL] = (u32)tval;
++		trap_box[TB_FIRST_MSTATUS] = (u32)TRAP_BOX_STATUS();
++		trap_box[TB_FIRST_MTVEC] = (u32)TRAP_BOX_VEC();
++		trap_box[TB_FIRST_MHARTID] = (u32)TRAP_BOX_HART();
++		trap_box[TB_FIRST_SP] = (u32)sp;
++		for (i = 0; i < TRAP_BOX_FRAME_WORDS; i++)
++			trap_box[TB_FIRST_REGS + i] = frame[i];
++	}
++
++	trap_box[TB_LAST_CAUSE] = (u32)cause;
++	trap_box[TB_LAST_EPC] = (u32)epc;
++	trap_box[TB_LAST_TVAL] = (u32)tval;
++	trap_box[TB_LAST_MSTATUS] = (u32)TRAP_BOX_STATUS();
++	trap_box[TB_LAST_MTVEC] = (u32)TRAP_BOX_VEC();
++	trap_box[TB_LAST_MHARTID] = (u32)TRAP_BOX_HART();
++	trap_box[TB_LAST_SP] = (u32)sp;
++}
++
++static void trap_box_dump(void)
++{
++	int i;
++
++	if (trap_box[TB_MAGIC] != TRAP_BOX_MAGIC) {
++		printf("CRASH-BOX: unarmed\n");
++		return;
++	}
++	if (trap_box[TB_COUNT] == 0) {
++		printf("CRASH-BOX: armed, no traps\n");
++		return;
++	}
++
++	printf("CRASH-BOX count=%lu\n", (unsigned long)trap_box[TB_COUNT]);
++	printf("CRASH-BOX first: cause=%08lx epc=%08lx tval=%08lx\n",
++	       (unsigned long)trap_box[TB_FIRST_CAUSE],
++	       (unsigned long)trap_box[TB_FIRST_EPC],
++	       (unsigned long)trap_box[TB_FIRST_TVAL]);
++	printf("CRASH-BOX first: status=%08lx tvec=%08lx hartid=%lu sp=%08lx\n",
++	       (unsigned long)trap_box[TB_FIRST_MSTATUS],
++	       (unsigned long)trap_box[TB_FIRST_MTVEC],
++	       (unsigned long)trap_box[TB_FIRST_MHARTID],
++	       (unsigned long)trap_box[TB_FIRST_SP]);
++	printf("CRASH-BOX: cycle/time stamps unavailable (rev6: no counter-CSR reads)\n");
++
++	for (i = 1; i < TRAP_BOX_FRAME_WORDS; i++) {
++		printf(" x%d=%08lx", i,
++		       (unsigned long)trap_box[TB_FIRST_REGS + i]);
++		if ((i % 6) == 0)
++			printf("\n");
++	}
++	printf("\n");
++
++	if (trap_box[TB_COUNT] > 1) {
++		printf("CRASH-BOX last: cause=%08lx epc=%08lx tval=%08lx\n",
++		       (unsigned long)trap_box[TB_LAST_CAUSE],
++		       (unsigned long)trap_box[TB_LAST_EPC],
++		       (unsigned long)trap_box[TB_LAST_TVAL]);
++	}
++
++	if ((trap_box[TB_FIRST_CAUSE] & ~MCAUSE_INT) == CAUSE_FETCH_ACCESS &&
++	    trap_box[TB_FIRST_EPC] == trap_box[TB_FIRST_MTVEC])
++		printf("CRASH-BOX note: first trap is the trap-vector fetch fault (cause=%lu epc==tvec); hardware overwrote the original CSRs before any handler ran (r27 pattern); the first regs block is the original context\n",
++		       (unsigned long)CAUSE_FETCH_ACCESS);
++}
++
+ static void show_efi_loaded_images(uintptr_t epc)
+ {
+ 	efi_print_image_infos((void *)epc);
+@@ -136,6 +302,8 @@
+ 		"Store/AMO page fault",
+ 	};
+ 
++	trap_box_dump();
++
+ 	if (gd->arch.resume) {
+ 		gd->arch.resume->code = code;
+ 		longjmp(gd->arch.resume->jump, 1);
+@@ -164,6 +332,7 @@
+ 
+ int interrupt_init(void)
+ {
++	trap_box_arm();
+ 	return 0;
+ }
+ 
+--- a/board/andestech/ae350/ae350.c
++++ b/board/andestech/ae350/ae350.c
+@@ -79,27 +79,6 @@
+ 	return 0;
+ }
+ 
+-#define ANDES_HW_DTB_ADDRESS	0xF2000000
+-int board_fdt_blob_setup(void **fdtp)
+-{
+-	if (IS_ENABLED(CONFIG_OF_SEPARATE) || IS_ENABLED(CONFIG_OF_BOARD)) {
+-		if (fdt_magic((uintptr_t)gd->arch.firmware_fdt_addr) ==
+-			FDT_MAGIC) {
+-			*fdtp = (void *)(ulong)gd->arch.firmware_fdt_addr;
+-
+-			return 0;
+-		}
+-	}
+-
+-	if (fdt_magic(CONFIG_SYS_FDT_BASE) == FDT_MAGIC) {
+-		*fdtp = (void *)CONFIG_SYS_FDT_BASE;
+-
+-		return 0;
+-	}
+-
+-	return -EINVAL;
+-}
+-
+ #ifdef CONFIG_SPL_BOARD_INIT
+ void spl_board_init()
+ {
+--- a/cmd/Kconfig
++++ b/cmd/Kconfig
+@@ -1423,6 +1423,12 @@
+ 	help
+ 	  Load a binary file over serial line.
+ 
++config CMD_LOADZ
++	bool "loadz"
++	default y if TARGET_ANDES_AE350
++	help
++	  Load a binary file over the serial line using the ZMODEM protocol.
++
+ config CMD_LOADM
+ 	bool "loadm"
+ 	help
+@@ -1960,6 +1966,17 @@
+ 	help
+ 	  Print file as hexdump to standard output
+ 
++config CMD_ETHDIAG
++	bool "ethdiag - dump LiteEth RX/TX diagnostic counters"
++	depends on NET
++	depends on LITEETH
++	help
++	  Print the LiteEth driver's RX/TX diagnostic counters after an
++	  Ethernet stall: recv calls, pending events seen, rejected residue
++	  lengths, packets delivered, packet-free calls, TX not-ready events
++	  and the last descriptor slot/length. Intended for the AE350
++	  SD-update probe (driver drivers/net/liteeth.c).
++
+ endmenu
+ 
+ if NET
+--- a/cmd/load.c
++++ b/cmd/load.c
+@@ -23,6 +23,7 @@
+ #include <s_record.h>
+ #include <serial.h>
+ #include <xyzModem.h>
++#include <zmodem.h>
+ #include <asm/cache.h>
+ #include <asm/global_data.h>
+ #include <linux/delay.h>
+@@ -417,6 +418,50 @@
+ 
+ #endif
+ 
++#if defined(CONFIG_CMD_LOADZ)
++static int do_load_serial_zmodem(struct cmd_tbl *cmdtp, int flag, int argc,
++				 char *const argv[])
++{
++	ulong addr = CONFIG_SYS_LOAD_ADDR;
++	ulong maxlen;
++	ulong received = 0;
++	char fname[128];
++	char *s;
++	int ret;
++
++	s = env_get("loadaddr");
++	if (s)
++		addr = hextoul(s, NULL);
++	if (argc >= 2)
++		addr = hextoul(argv[1], NULL);
++	if (argc > 2)
++		return CMD_RET_USAGE;
++
++	maxlen = ~(ulong)addr + 1;
++	if (!maxlen)
++		maxlen = ~(ulong)0;
++
++	fname[0] = 0;
++	printf("## Ready for binary (zmodem) download to 0x%08lx...\n", addr);
++	ret = zmodem_receive((void *)addr, maxlen, &received, fname,
++			     sizeof(fname));
++	if (ret) {
++		image_load_addr = 0;
++		printf("## Binary (zmodem) download aborted\n");
++		return CMD_RET_FAILURE;
++	}
++
++	printf("## ZMODEM download complete: %lu bytes at 0x%08lx",
++	       received, addr);
++	if (fname[0])
++		printf(" (%s)", fname);
++	printf("\n## Start Addr      = 0x%08lX\n", addr);
++	image_load_addr = addr;
++
++	return CMD_RET_SUCCESS;
++}
++#endif /* CONFIG_CMD_LOADZ */
++
+ #if defined(CONFIG_CMD_LOADB)
+ /*
+  * loadb command (load binary) included
+@@ -1182,6 +1227,15 @@
+ 
+ #endif	/* CONFIG_CMD_LOADB */
+ 
++#if defined(CONFIG_CMD_LOADZ)
++U_BOOT_CMD(
++	loadz, 2, 0,	do_load_serial_zmodem,
++	"load binary file over serial line (zmodem mode)",
++	"[ addr ]\n"
++	"    - load binary file over serial line at address 'addr'"
++);
++#endif	/* CONFIG_CMD_LOADZ */
++
+ #if defined(CONFIG_CMD_LOADM)
+ U_BOOT_CMD(
+ 	loadm, 4, 0,	do_load_memory_bin,
+--- a/cmd/Makefile
++++ b/cmd/Makefile
+@@ -223,6 +223,7 @@
+ obj-$(CONFIG_CMD_DFU) += dfu.o
+ obj-$(CONFIG_CMD_GPT) += gpt.o
+ obj-$(CONFIG_CMD_MBR) += mbr.o
++obj-$(CONFIG_CMD_ETHDIAG) += ethdiag.o
+ obj-$(CONFIG_CMD_ETHSW) += ethsw.o
+ obj-$(CONFIG_CMD_AXI) += axi.o
+ obj-$(CONFIG_CMD_PVBLOCK) += pvblock.o
+--- a/common/Makefile
++++ b/common/Makefile
+@@ -100,6 +100,7 @@
+ obj-$(CONFIG_$(PHASE_)LOG_SYSLOG) += log_syslog.o
+ obj-y += s_record.o
+ obj-$(CONFIG_CMD_LOADB) += xyzModem.o
++obj-$(CONFIG_CMD_LOADZ) += zmodem.o
+ obj-$(CONFIG_$(PHASE_)YMODEM_SUPPORT) += xyzModem.o
+ 
+ obj-$(CONFIG_$(PHASE_)AVB_VERIFY) += avb_verify.o
+--- a/common/spl/spl_opensbi.c
++++ b/common/spl/spl_opensbi.c
+@@ -107,6 +107,8 @@
+ 	opensbi_info.boot_hart = gd->arch.boot_hart;
+ 
+ 	opensbi_entry = (opensbi_entry_t)spl_image->entry_point;
++	if (!CONFIG_IS_ENABLED(SYS_DCACHE_OFF))
++		flush_dcache_all();
+ 	invalidate_icache_all();
+ 
+ #ifdef CONFIG_SPL_SMP
+--- a/drivers/mmc/Kconfig
++++ b/drivers/mmc/Kconfig
+@@ -865,6 +865,19 @@
+ 	  This is needed if support for any SD/SDIO/MMC devices is required.
+ 	  If unsure, say N.
+ 
++config LITEX_MMC
++	bool "LiteX LiteSDCard MMC controller"
++	depends on MMC && DM_MMC && OF_CONTROL
++	help
++	  Support for the LiteX LiteSDCard SD/MMC controller, accessed over a
++	  LiteX CSR bank. The controller is described by the "litex,mmc" DT
++	  binding (dts/upstream/Bindings/mmc/litex,mmc.yaml) with the regions
++	  "phy", "core", "reader", "writer" and "irq".
++
++	  This is a local port of the Linux driver
++	  drivers/mmc/host/litex_mmc.c to U-Boot's driver model. If unsure,
++	  say N.
++
+ endif
+ 
+ config FSL_SDHC_V2_3
+--- a/drivers/mmc/Makefile
++++ b/drivers/mmc/Makefile
+@@ -83,4 +83,5 @@
+ obj-$(CONFIG_RENESAS_SDHI)		+= tmio-common.o renesas-sdhi.o
+ obj-$(CONFIG_MMC_BCM2835)		+= bcm2835_sdhost.o
+ obj-$(CONFIG_MMC_MTK)			+= mtk-sd.o
++obj-$(CONFIG_LITEX_MMC)		+= litex_mmc.o
+ obj-$(CONFIG_MMC_SDHCI_F_SDH30)		+= f_sdh30.o
+--- a/drivers/mtd/spi/spi-nor-ids.c
++++ b/drivers/mtd/spi/spi-nor-ids.c
+@@ -681,44 +681,9 @@
+ 	{ INFO("XM25QH01D", 0x204021, 0, 64 * 1024, 2048, SECT_4K | SPI_NOR_DUAL_READ | SPI_NOR_QUAD_READ | SPI_NOR_4B_OPCODES) },
+ #endif
+ #ifdef CONFIG_SPI_FLASH_XTX
+-	/* XTX Technology Limited */
+-	/* adding these 3V QSPI flash parts */
+-	{ INFO("xt25f08", 0x0b4014, 0, 64 * 1024, 16,
+-	       SECT_4K | SPI_NOR_DUAL_READ | SPI_NOR_QUAD_READ) },
+-	{ INFO("xt25f16", 0x0b4015, 0, 64 * 1024, 32,
+-	       SECT_4K | SPI_NOR_DUAL_READ | SPI_NOR_QUAD_READ) },
+-	{ INFO("xt25f32", 0x0b4016, 0, 64 * 1024, 64,
+-	       SECT_4K | SPI_NOR_DUAL_READ | SPI_NOR_QUAD_READ) },
+-	{ INFO("xt25f64", 0x0b4017, 0, 64 * 1024, 128,
+-	       SECT_4K | SPI_NOR_DUAL_READ | SPI_NOR_QUAD_READ) },
++	/* XTX Technology Limited; AE350 policy: only xt25f128 */
+ 	{ INFO("xt25f128", 0x0b4018, 0, 64 * 1024, 256,
+ 	       SECT_4K | SPI_NOR_DUAL_READ | SPI_NOR_QUAD_READ) },
+-	{ INFO("xt25f256", 0x0b4019, 0, 64 * 1024, 512,
+-	       SECT_4K | SPI_NOR_DUAL_READ | SPI_NOR_QUAD_READ | SPI_NOR_4B_OPCODES) },
+-	/* adding these 1.8V QSPI flash parts */
+-	{ INFO("xt25q08", 0x0b6014, 0, 64 * 1024, 16,
+-	       SECT_4K | SPI_NOR_DUAL_READ | SPI_NOR_QUAD_READ) },
+-	{ INFO("xt25q16", 0x0b6015, 0, 64 * 1024, 32,
+-	       SECT_4K | SPI_NOR_DUAL_READ | SPI_NOR_QUAD_READ) },
+-	{ INFO("xt25q32", 0x0b6016, 0, 64 * 1024, 64,
+-	       SECT_4K | SPI_NOR_DUAL_READ | SPI_NOR_QUAD_READ) },
+-	{ INFO("xt25q64", 0x0b6017, 0, 64 * 1024, 128,
+-	       SECT_4K | SPI_NOR_DUAL_READ | SPI_NOR_QUAD_READ) },
+-	{ INFO("xt25q128", 0x0b6018, 0, 64 * 1024, 256,
+-	       SECT_4K | SPI_NOR_DUAL_READ | SPI_NOR_QUAD_READ) },
+-	{ INFO("xt25q256", 0x0b6019, 0, 64 * 1024, 512,
+-	       SECT_4K | SPI_NOR_DUAL_READ | SPI_NOR_QUAD_READ | SPI_NOR_4B_OPCODES) },
+-	{ INFO("xt25q512", 0x0b601A, 0, 64 * 1024, 1024,
+-	       SECT_4K | SPI_NOR_DUAL_READ | SPI_NOR_QUAD_READ | SPI_NOR_4B_OPCODES) },
+-	{ INFO("xt25q01g", 0x0b601B, 0, 64 * 1024, 2048,
+-	       SECT_4K | SPI_NOR_DUAL_READ | SPI_NOR_QUAD_READ | SPI_NOR_4B_OPCODES) },
+-	{ INFO("xt55q02g", 0x0b601C, 0, 64 * 1024, 4096,
+-	       SECT_4K | SPI_NOR_DUAL_READ | SPI_NOR_QUAD_READ | SPI_NOR_4B_OPCODES) },
+-	/* adding these wide voltage QSPI flash parts */
+-	{ INFO("xt25w512", 0x0b651A, 0, 64 * 1024, 1024,
+-	       SECT_4K | SPI_NOR_DUAL_READ | SPI_NOR_QUAD_READ | SPI_NOR_4B_OPCODES) },
+-	{ INFO("xt25w01g", 0x0b651B, 0, 64 * 1024, 2048,
+-	       SECT_4K | SPI_NOR_DUAL_READ | SPI_NOR_QUAD_READ | SPI_NOR_4B_OPCODES) },
+ #endif
+ #ifdef CONFIG_SPI_FLASH_ZBIT
+ 	/* Zbit Semiconductor Inc. */
+--- a/drivers/net/liteeth.c
++++ b/drivers/net/liteeth.c
+@@ -9,6 +9,7 @@
+ 
+ #include <dm.h>
+ #include <dm/device_compat.h>
++#include <liteeth.h>
+ #include <net.h>
+ 
+ #define LITEETH_WRITER_SLOT       0x00
+@@ -29,6 +30,45 @@
+ #define LITEETH_PREAMBLE_ERRORS   0x3C
+ #define LITEETH_CRC_ERRORS        0x40
+ 
++/* F1 rev8 (2026-10-14): MDIO/CRG region words used by the
++ * activity-qualified rearm-v2 (the same bank the U-Boot console reads at
++ * 0xE8000810):
++ *   0x10 rx_wdog_ctrl     bit0=arm, bit1=escalate
++ *   0x14 rx_clk_edges     RXC/1024 edge odometer (read-only)
++ */
++#define LITEETH_MDIO_RX_WDOG_CTRL  0x10
++#define LITEETH_MDIO_RX_CLK_EDGES  0x14
++
++/* F1 rev8 trigger: N consecutive no-pending recv() calls before the stall
++ * check runs.  A healthy transfer delivers a frame every ~0.7 ms (1514 B at
++ * 1 GbE), so the stack never accumulates a streak this long while RX data
++ * flows; the rD/r79 wedges leave 0.4-0.9 s of RX-data idle with the RXC
++ * odometer advancing, which always reaches N (round-6 D2: wedged chunks
++ * delivered 0.4-2.2 k frames vs ~2.9 k healthy).
++ */
++#define LITEETH_REARM_V2_STALL_CALLS 4096
++/* Bounded stat-FIFO pop attempts per heal.  EV_PENDING is a level
++ * (stat-FIFO not empty), so a write while it reads 0 is a no-op and each
++ * iteration re-checks: a frame that latched in the race window is never
++ * popped.
++ */
++#define LITEETH_REARM_V2_POP_TRIES   4
++
++/* rev9 D2 (2026-10-14) board-side ARP responder: from the r6/r7 captures the
++ * board answers 0 of 78 host unicast ARP probes while its own 97 ARP
++ * requests resolve normally, so the host neighbour entry cycles
++ * STALE->DELAY->PROBE->FAILED and the kernel mutes the TFTP DATA path at
++ * FAILED.  The U-Boot
++ * reply path itself is present and reachable (net/arp.c ARPOP_REQUEST ->
++ * net_update_ether + eth_send; the rev9 build also proves the compiled
++ * branch), so rev9 answers a request for net_ip directly from liteeth_recv
++ * the instant the frame is delivered, independent of the net stack's poll
++ * timing, its ARP wait state, and any later stall of the shared RX cone.
++ * The frame is still handed to the net stack (a second, idempotent reply is
++ * possible and harmless); the counters below make the wire outcome
++ * decidable: req_seen=0 with probes on the wire proves the frames are lost
++ * upstream of the driver (fabric RX cone, F2/F3 territory).
++ */
+ struct liteeth {
+ 	struct udevice *dev;
+ 
+@@ -44,24 +84,206 @@
+ 	u32 rx_slot;
+ 	u32 num_rx_slots;
+ 	void __iomem *rx_base;
++
++	/* Diagnostic counters for the ethdiag command (never reset) */
++	u32 diag_recv_calls;
++	u32 diag_pending_seen;
++	u32 diag_len_rejects;
++	u32 diag_pkts_delivered;
++	u32 diag_free_calls;
++	u32 diag_tx_notready;
++	u32 diag_last_slot;
++	u32 diag_last_len;
++
++	/* B2 RX stall detector (2026-10-10): writer-error baseline and the
++	 * re-arm counter, both surfaced by the ethdiag command.
++	 */
++	u32 last_wr_errors;
++	u32 diag_rearms;
++
++	/* F1 rev8 (2026-10-14) activity-qualified rearm-v2 state: the wedge
++	 * signature is RX data idle while the RXC odometer still advances,
++	 * which the fabric watchdog (pad-silence based) cannot see.
++	 */
++	void __iomem *mdio_base;
++	u32 v2_stall_calls;	/* consecutive no-pending recv calls */
++	u32 v2_stall_max;	/* longest streak this session (telemetry) */
++	u32 v2_next_check;	/* next streak length that samples the RXC odometer */
++	u32 v2_rxc_ref;		/* rx_clk_edges at the last check base */
++	u32 v2_rearms;		/* qualified rearm-v2 heals (telemetry) */
++	u8 v2_seen;		/* >=1 frame latched this session */
++	u8 v2_checking;		/* RXC base sampled, awaiting an advance */
++	u8 v2_fired;		/* one heal per RX-data-idle episode */
++
++	/* rev9 D2 (2026-10-14) ARP responder telemetry (cumulative) */
++	u32 diag_arp_frames;	/* any ARP EtherType delivered to recv */
++	u32 diag_arp_req_seen;
++	u32 diag_arp_reply_sent;
++	u32 diag_arp_reply_fail;
+ };
+ 
++/* Re-arm the LiteEth writer/reader event latches; this is the exact
++ * sequence .start used before the B2 rework.  The mapped MAC window has no
++ * other re-armable state (no MAC soft reset; the RX watchdog/PHY CSRs live
++ * in the separate MDIO bank), so this is the strongest driver-side
++ * recovery.
++ */
++static void liteeth_hw_rearm(struct liteeth *priv)
++{
++	litex_write8(priv->base + LITEETH_WRITER_EV_PENDING, 1);
++	litex_write8(priv->base + LITEETH_READER_EV_PENDING, 1);
++	litex_write8(priv->base + LITEETH_WRITER_EV_ENABLE, 1);
++	litex_write8(priv->base + LITEETH_READER_EV_ENABLE, 1);
++}
++
++/* F1 rev8 heal ("activity-
++ * qualified rearm-v2"): (a) pop stat-FIFO residue with a bounded loop that
++ * re-checks the level before every pop (a live frame is never popped),
++ * (b) restart the fabric watchdog episode 0 -> 3 (arm+escalate; the round
++ * arms it to 3, this restores the same episode state; skipped when the
++ * MDIO region is not mapped -- fail-closed, no fabricated qualification),
++ * (c) re-enable both event latches.
++ *
++ * Reach (honest scope): this can only recover a stall in the event-latch /
++ * stat-FIFO / wdog-episode cone.  It cannot reset the sys-domain writer
++ * FSM or the PHY (F2/F3 territory).
++ */
++static void liteeth_rx_rearm_v2(struct liteeth *priv)
++{
++	int i;
++
++	for (i = 0; i < LITEETH_REARM_V2_POP_TRIES; i++) {
++		if (litex_read8(priv->base + LITEETH_WRITER_EV_PENDING))
++			break;
++		litex_write8(priv->base + LITEETH_WRITER_EV_PENDING, 1);
++	}
++
++	if (priv->mdio_base) {
++		litex_write32(priv->mdio_base + LITEETH_MDIO_RX_WDOG_CTRL, 0);
++		litex_write32(priv->mdio_base + LITEETH_MDIO_RX_WDOG_CTRL, 3);
++	}
++
++	liteeth_hw_rearm(priv);
++
++	priv->v2_rearms++;
++	if (priv->v2_rearms <= 5)
++		printf("liteeth: RX rearm-v2 #%u (stall %u calls, rxc %u)\n",
++		       priv->v2_rearms, priv->v2_stall_calls, priv->v2_rxc_ref);
++}
++
++/* F1 rev8 qualification, called only from the no-pending branch: session
++ * active (v2_seen) AND RX data idle (v2_stall_calls >= N consecutive
++ * no-pending calls) AND the RXC odometer advanced between two checks (PHY
++ * clock alive) AND not in a hazard window (no live frame; one heal per
++ * episode, reset by any latched frame).  If the odometer does not advance
++ * the case belongs to the fabric watchdog's RXC-silent stage-2 and no heal
++ * is issued.
++ */
++static void liteeth_rx_stall_check(struct liteeth *priv)
++{
++	u32 edges;
++
++	priv->v2_stall_calls++;
++	if (priv->v2_stall_calls > priv->v2_stall_max)
++		priv->v2_stall_max = priv->v2_stall_calls;
++	if (!priv->v2_seen || priv->v2_fired || !priv->mdio_base)
++		return;
++	if (priv->v2_stall_calls < LITEETH_REARM_V2_STALL_CALLS)
++		return;
++	if (!priv->v2_checking) {
++		priv->v2_rxc_ref = litex_read32(
++			priv->mdio_base + LITEETH_MDIO_RX_CLK_EDGES);
++		priv->v2_checking = 1;
++		priv->v2_next_check = priv->v2_stall_calls +
++				      LITEETH_REARM_V2_STALL_CALLS;
++		return;
++	}
++	if (priv->v2_stall_calls < priv->v2_next_check)
++		return;
++	edges = litex_read32(priv->mdio_base + LITEETH_MDIO_RX_CLK_EDGES);
++	if (edges == priv->v2_rxc_ref) {
++		priv->v2_next_check = priv->v2_stall_calls +
++				      LITEETH_REARM_V2_STALL_CALLS;
++		return;
++	}
++	priv->v2_rxc_ref = edges;
++	priv->v2_fired = 1;
++	liteeth_rx_rearm_v2(priv);
++}
++
++static void liteeth_arp_maybe_reply(struct udevice *dev, uchar *pkt, int len);
++
+ static int liteeth_recv(struct udevice *dev, int flags, uchar **packetp)
+ {
+ 	struct liteeth *priv = dev_get_priv(dev);
+ 	u8 rx_slot;
+ 	int len;
+ 
++	priv->diag_recv_calls++;
++
+ 	if (!litex_read8(priv->base + LITEETH_WRITER_EV_PENDING)) {
++		u32 wr_errors = litex_read32(priv->base + LITEETH_WRITER_ERRORS);
++
++		/* B2 RX re-arm: WRITER_ERRORS grows whenever the FPGA writer
++		 * could not deliver a frame.  Once the writer has stalled the
++		 * event latch can stay silent for the rest of the command; a
++		 * growth seen while no frame is pending re-arms the event
++		 * latches so later frames can latch again instead of hanging
++		 * until the next eth_halt/eth_init cycle.
++		 */
++		if (wr_errors != priv->last_wr_errors) {
++			priv->last_wr_errors = wr_errors;
++			liteeth_hw_rearm(priv);
++			priv->diag_rearms++;
++			if (priv->diag_rearms <= 5)
++				printf("liteeth: RX re-arm #%u (writer errors %u)\n",
++				       priv->diag_rearms, wr_errors);
++		}
++
++		/* F1 rev8: activity-qualified rearm-v2 (RX data idle while
++		 * the RXC odometer advances).  Runs after the B2 check and
++		 * only on this no-pending branch.
++		 */
++		liteeth_rx_stall_check(priv);
++
+ 		debug("liteeth: No packet ready\n");
+ 		return -EAGAIN;
+ 	}
+ 
++	priv->diag_pending_seen++;
++
++	/* A latched frame ends the rearm-v2 idle episode: the RX data path
++	 * delivered, so the session is active and not idle.  v2_seen makes
++	 * the later qualification session-scoped.
++	 */
++	priv->v2_seen = 1;
++	priv->v2_stall_calls = 0;
++	priv->v2_checking = 0;
++	priv->v2_fired = 0;
++
+ 	rx_slot = litex_read8(priv->base + LITEETH_WRITER_SLOT);
+ 	len = litex_read32(priv->base + LITEETH_WRITER_LENGTH);
+ 
++	priv->diag_last_slot = rx_slot;
++	priv->diag_last_len = len;
++
+ 	debug("%s: slot %d len 0x%x\n", __func__, rx_slot, len);
+ 
++	if (len <= 0 || len > priv->slot_size) {
++		debug("%s: drop residue slot %d len 0x%x\n", __func__, rx_slot, len);
++		litex_write8(priv->base + LITEETH_WRITER_EV_PENDING, 1);
++		priv->diag_len_rejects++;
++		return -EAGAIN;
++	}
++
++	priv->diag_pkts_delivered++;
++
++	/* rev9 D2: answer an ARP request for our IP from the delivery path
++	 * itself; the frame is still handed to the net stack below.
++	 */
++	liteeth_arp_maybe_reply(dev, priv->rx_base + rx_slot * priv->slot_size,
++				len);
++
+ 	*packetp = priv->rx_base + rx_slot * priv->slot_size;
+ 
+ 	return len;
+@@ -71,6 +293,8 @@
+ {
+ 	struct liteeth *priv = dev_get_priv(dev);
+ 
++	priv->diag_free_calls++;
++
+ 	litex_write8(priv->base + LITEETH_WRITER_EV_PENDING, 1);
+ 
+ 	return 0;
+@@ -80,13 +304,25 @@
+ {
+ 	struct liteeth *priv = dev_get_priv(dev);
+ 
+-	/* Clear pending events */
+-	litex_write8(priv->base + LITEETH_WRITER_EV_PENDING, 1);
+-	litex_write8(priv->base + LITEETH_READER_EV_PENDING, 1);
++	liteeth_hw_rearm(priv);
+ 
+-	/* Enable events */
+-	litex_write8(priv->base + LITEETH_WRITER_EV_ENABLE, 1);
+-	litex_write8(priv->base + LITEETH_READER_EV_ENABLE, 1);
++	/* Baseline for the B2 RX stall detector: only growth of
++	 * WRITER_ERRORS during this session may trigger a re-arm (the FPGA
++	 * register is never cleared).
++	 */
++	priv->last_wr_errors = litex_read32(priv->base + LITEETH_WRITER_ERRORS);
++
++	/* F1 rev8: a new eth session starts with no RX activity and no idle
++	 * episode.  v2_rearms stays cumulative like the other ethdiag
++	 * counters.
++	 */
++	priv->v2_seen = 0;
++	priv->v2_stall_calls = 0;
++	priv->v2_stall_max = 0;
++	priv->v2_next_check = 0;
++	priv->v2_rxc_ref = 0;
++	priv->v2_checking = 0;
++	priv->v2_fired = 0;
+ 
+ 	return 0;
+ }
+@@ -105,6 +341,7 @@
+ 	void __iomem *txbuffer;
+ 
+ 	if (!litex_read8(priv->base + LITEETH_READER_READY)) {
++		priv->diag_tx_notready++;
+ 		printf("liteeth: reader not ready\n");
+ 		return -EAGAIN;
+ 	}
+@@ -124,6 +361,70 @@
+ 	return 0;
+ }
+ 
++/* rev9 D2 (2026-10-14): answer an ARP request for net_ip from the RX
++ * delivery path.  Validates the request exactly like net/arp.c
++ * (arp_receive) and builds the reply in a driver-local buffer, then sends
++ * it through the same liteeth_send used by the net stack.  Discriminators
++ * for the 0-reply evidence: frames==0 means no ARP EtherType frame reached
++ * the driver (fabric RX loss); frames>0 with req_seen==0 means ARP traffic
++ * is delivered but the probes fail validation (corruption, F-CRC cone);
++ * req_seen>0 with a growing reply_sent but no wire reply localizes the loss
++ * to the TX/PHY path.  reply_fail counts only driver-visible reader-busy
++ * refusals.
++ */
++static void liteeth_arp_maybe_reply(struct udevice *dev, uchar *pkt, int len)
++{
++	struct liteeth *priv = dev_get_priv(dev);
++	struct eth_pdata *pdata = dev_get_plat(dev);
++	struct ethernet_hdr *et, *reth;
++	struct arp_hdr *arp, *rarp;
++	u8 reply[ETHER_HDR_SIZE + ARP_HDR_SIZE];
++
++	if (len < ETHER_HDR_SIZE + ARP_HDR_SIZE)
++		return;
++	et = (struct ethernet_hdr *)pkt;
++	if (ntohs(et->et_protlen) != PROT_ARP)
++		return;
++	priv->diag_arp_frames++;
++	arp = (struct arp_hdr *)(pkt + ETHER_HDR_SIZE);
++	if (ntohs(arp->ar_hrd) != ARP_ETHER || ntohs(arp->ar_pro) != PROT_IP ||
++	    arp->ar_hln != ARP_HLEN || arp->ar_pln != ARP_PLEN ||
++	    ntohs(arp->ar_op) != ARPOP_REQUEST)
++		return;
++	if (!net_ip.s_addr)
++		return;
++	if (net_read_ip(&arp->ar_tpa).s_addr != net_ip.s_addr)
++		return;
++
++	priv->diag_arp_req_seen++;
++
++	reth = (struct ethernet_hdr *)reply;
++	rarp = (struct arp_hdr *)(reply + ETHER_HDR_SIZE);
++
++	memcpy(reth->et_dest, et->et_src, ARP_HLEN);
++	memcpy(reth->et_src, pdata->enetaddr, ARP_HLEN);
++	reth->et_protlen = htons(PROT_ARP);
++
++	rarp->ar_hrd = htons(ARP_ETHER);
++	rarp->ar_pro = htons(PROT_IP);
++	rarp->ar_hln = ARP_HLEN;
++	rarp->ar_pln = ARP_PLEN;
++	rarp->ar_op = htons(ARPOP_REPLY);
++	memcpy(&rarp->ar_sha, pdata->enetaddr, ARP_HLEN);
++	net_copy_ip(&rarp->ar_spa, &net_ip);
++	memcpy(&rarp->ar_tha, &arp->ar_sha, ARP_HLEN);
++	net_copy_ip(&rarp->ar_tpa, &arp->ar_spa);
++
++	if (liteeth_send(dev, reply, sizeof(reply)) == 0) {
++		priv->diag_arp_reply_sent++;
++		if (priv->diag_arp_reply_sent <= 5)
++			printf("liteeth: ARP reply #%u to %pI4\n",
++			       priv->diag_arp_reply_sent, &arp->ar_spa);
++	} else {
++		priv->diag_arp_reply_fail++;
++	}
++}
++
+ static void liteeth_setup_slots(struct liteeth *priv)
+ {
+ 	int err;
+@@ -184,6 +485,12 @@
+ 		return -EINVAL;
+ 	}
+ 
++	/* F1 rev8: the MDIO/CRG region (rx_wdog_ctrl 0x10, rx_clk_edges
++	 * 0x14) is optional.  Without it the rearm-v2 heal keeps only the
++	 * MAC-side actions and never fabricates an RXC qualification.
++	 */
++	priv->mdio_base = dev_remap_addr_name(dev, "mdio");
++
+ 	liteeth_setup_slots(priv);
+ 
+ 	/* Rx slots */
+@@ -202,6 +509,29 @@
+ 	{}
+ };
+ 
++#if IS_ENABLED(CONFIG_CMD_ETHDIAG)
++void liteeth_diag_dump(struct udevice *dev)
++{
++	struct liteeth *priv = dev_get_priv(dev);
++
++	printf("liteeth: rx recv_calls=%u pending_seen=%u len_rejects=%u\n",
++	       priv->diag_recv_calls, priv->diag_pending_seen,
++	       priv->diag_len_rejects);
++	printf("liteeth: rx delivered=%u free_calls=%u\n",
++	       priv->diag_pkts_delivered, priv->diag_free_calls);
++	printf("liteeth: tx notready=%u\n", priv->diag_tx_notready);
++	printf("liteeth: last slot=%u len=%u (0x%08x)\n",
++	       priv->diag_last_slot, priv->diag_last_len, priv->diag_last_len);
++	printf("liteeth: rx rearm_count=%u last_wr_errors=%u\n",
++	       priv->diag_rearms, priv->last_wr_errors);
++	printf("liteeth: rx rearm_v2=%u stall_max=%u rxc_ref=%u\n",
++	       priv->v2_rearms, priv->v2_stall_max, priv->v2_rxc_ref);
++	printf("liteeth: arp frames=%u req_seen=%u reply_sent=%u reply_fail=%u\n",
++	       priv->diag_arp_frames, priv->diag_arp_req_seen,
++	       priv->diag_arp_reply_sent, priv->diag_arp_reply_fail);
++}
++#endif
++
+ U_BOOT_DRIVER(liteeth) = {
+ 	.name = "liteeth",
+ 	.id = UCLASS_ETH,
+--- a/drivers/spi/atcspi200_spi.c
++++ b/drivers/spi/atcspi200_spi.c
+@@ -10,6 +10,7 @@
+ #include <log.h>
+ #include <malloc.h>
+ #include <spi.h>
++#include <spi-mem.h>
+ #include <asm/global_data.h>
+ #include <asm/io.h>
+ #include <dm.h>
+@@ -76,6 +77,8 @@
+ 
+ struct nds_spi_slave {
+ 	volatile struct atcspi200_spi_regs *regs;
++	void __iomem	*cs_sel;	/* R231 fabric target select */
++	int		fixed_target;	/* DT override, -1 = follow CS */
+ 	int		to;
+ 	unsigned int	freq;
+ 	ulong		clock;
+@@ -114,9 +117,41 @@
+ 
+ }
+ 
++static int __atcspi200_spi_select_target(struct nds_spi_slave *ns,
++					 unsigned int cs)
++{
++	u32 target, val;
++
++	if (!ns->cs_sel)
++		return 0;
++
++	target = ns->fixed_target >= 0 ? ns->fixed_target : (cs == 1 ? 1 : 0);
++	writel(target, ns->cs_sel);
++	val = readl(ns->cs_sel) & 1;
++	if (val != target) {
++		printf("atcspi200: fabric CS target %u did not stick (read %u)\n",
++		       target, val);
++		return -EIO;
++	}
++
++	return 0;
++}
++
++static void __atcspi200_spi_abort(struct nds_spi_slave *ns)
++{
++	int to = SPI_TIMEOUT;
++
++	/* Release the native CS and empty both FIFOs after a stuck transfer. */
++	ns->regs->ctrl |= (TXFRST | RXFRST | SPIRST);
++	while ((ns->regs->ctrl & (TXFRST | RXFRST | SPIRST)) && to--)
++		;
++	ns->regs->timing = ns->mtiming;
++}
++
+ static int __atcspi200_spi_claim_bus(struct nds_spi_slave *ns)
+ {
+ 		unsigned int format=0;
++		ns->to = SPI_TIMEOUT;
+ 		ns->regs->ctrl |= (TXFRST|RXFRST|SPIRST);
+ 		while((ns->regs->ctrl &(TXFRST|RXFRST|SPIRST))&&(ns->to--))
+ 			if(!ns->to)
+@@ -290,6 +325,182 @@
+ 		return ret;
+ }
+ 
++
++/*
++ * One full-duplex 8-bit hardware transfer (TransMode 0, "write and read at
++ * the same time").  The vendor split-port wrapper only drives MOSI/SCLK/CS in
++ * this mode, so writes must clock the RX side as well and drain/discard it.
++ * len is one command+address+dummy+data stream, capped at the controller's
++ * 512-word hardware count.
++ */
++static int __atcspi200_spi_mem_xfer(struct nds_spi_slave *ns,
++				    const u8 *tx, u8 *rx, unsigned int len)
++{
++	unsigned int tx_left, rx_left;
++	u32 tc, st;
++	int timeout;
++
++	if (!tx || !rx || !len || len > MAX_TRANSFER_LEN)
++		return -EINVAL;
++
++	tx_left = len;
++	rx_left = len;
++
++	ns->to = SPI_TIMEOUT;
++	ns->regs->ctrl |= (TXFRST | RXFRST);
++	while ((ns->regs->ctrl & (TXFRST | RXFRST)) && ns->to--)
++		if (!ns->to)
++			return -EINVAL;
++
++	ns->regs->format = ns->mode | DATA_LENGTH(8);
++	__atcspi200_spi_set_speed(ns);
++
++	tc = ns->regs->tctrl;
++	tc &= ~(WCNT_MASK | RCNT_MASK | TRAMODE_MASK);
++	tc |= TRAMODE_WR_SYNC;
++	tc |= (len - 1) << WCNT_OFFSET;
++	tc |= (len - 1) << RCNT_OFFSET;
++	ns->regs->tctrl = tc;
++	ns->regs->cmd = 1;
++
++	timeout = SPI_TIMEOUT;
++	while (tx_left || rx_left) {
++		int progress = 0;
++
++		st = in_le32(&ns->regs->status);
++
++		if (tx_left && !(st & TXFFL)) {
++			ns->regs->data = *tx++;
++			tx_left--;
++			progress = 1;
++		}
++
++		if (rx_left) {
++			unsigned int cnt = (st & RXFVE_MASK) >> RXFVE_OFFSET;
++
++			while (cnt-- && rx_left) {
++				u32 val = ns->regs->data;
++
++				*rx++ = val & 0xff;
++				rx_left--;
++				progress = 1;
++			}
++		}
++
++		if (!progress && --timeout <= 0) {
++			printf("atcspi200: mem transfer timeout\n");
++			__atcspi200_spi_abort(ns);
++			return -ETIMEDOUT;
++		}
++	}
++
++	timeout = SPI_TIMEOUT;
++	while ((ns->regs->status & SPIBSY) && timeout--)
++		;
++	if (!timeout) {
++		printf("atcspi200: mem transfer still busy\n");
++		__atcspi200_spi_abort(ns);
++		return -ETIMEDOUT;
++	}
++
++	ns->regs->timing = ns->mtiming;
++
++	return 0;
++}
++
++#define ATCSPI200_MEM_MAX_TOTAL	MAX_TRANSFER_LEN
++
++static bool atcspi200_spi_mem_supports_op(struct spi_slave *slave,
++					  const struct spi_mem_op *op)
++{
++	(void)slave;
++
++	if (op->cmd.nbytes != 1 || op->cmd.buswidth != 1)
++		return false;
++
++	if (op->addr.nbytes > 4 ||
++	    (op->addr.nbytes && op->addr.buswidth != 1))
++		return false;
++
++	if (op->dummy.nbytes > 4 ||
++	    (op->dummy.nbytes && op->dummy.buswidth != 1))
++		return false;
++
++	if (op->data.nbytes && op->data.buswidth != 1)
++		return false;
++
++	if (op->cmd.dtr || op->addr.dtr || op->dummy.dtr || op->data.dtr)
++		return false;
++
++	return true;
++}
++
++static int atcspi200_spi_mem_adjust_op_size(struct spi_slave *slave,
++					    struct spi_mem_op *op)
++{
++	unsigned int hdr = 1 + op->addr.nbytes + op->dummy.nbytes;
++
++	(void)slave;
++
++	if (hdr > ATCSPI200_MEM_MAX_TOTAL)
++		return -EINVAL;
++
++	if (op->data.nbytes > ATCSPI200_MEM_MAX_TOTAL - hdr)
++		op->data.nbytes = ATCSPI200_MEM_MAX_TOTAL - hdr;
++
++	return 0;
++}
++
++static int atcspi200_spi_mem_exec_op(struct spi_slave *slave,
++				     const struct spi_mem_op *op)
++{
++	struct udevice *bus = slave->dev->parent;
++	struct nds_spi_slave *ns = dev_get_priv(bus);
++	unsigned int hdr = 1 + op->addr.nbytes + op->dummy.nbytes;
++	unsigned int total;
++	u8 *txbuf, *rxbuf;
++	unsigned int i;
++	int ret;
++
++	/* Do not let a large data.nbytes wrap the unsigned addition. */
++	if (hdr > ATCSPI200_MEM_MAX_TOTAL ||
++	    op->data.nbytes > ATCSPI200_MEM_MAX_TOTAL - hdr)
++		return -EINVAL;
++
++	total = hdr + op->data.nbytes;
++
++	txbuf = malloc(total);
++	rxbuf = malloc(total);
++	if (!txbuf || !rxbuf) {
++		ret = -ENOMEM;
++		goto out;
++	}
++	memset(txbuf, 0, total);
++	memset(rxbuf, 0, total);
++
++	txbuf[0] = op->cmd.opcode;
++	for (i = 0; i < op->addr.nbytes; i++)
++		txbuf[1 + i] = op->addr.val >>
++			       (8 * (op->addr.nbytes - i - 1));
++
++	if (op->data.dir == SPI_MEM_DATA_OUT)
++		memcpy(txbuf + hdr, op->data.buf.out, op->data.nbytes);
++
++	ret = __atcspi200_spi_mem_xfer(ns, txbuf, rxbuf, total);
++	if (!ret && op->data.dir == SPI_MEM_DATA_IN && op->data.nbytes)
++		memcpy(op->data.buf.in, rxbuf + hdr, op->data.nbytes);
++out:
++	free(txbuf);
++	free(rxbuf);
++	return ret;
++}
++
++static const struct spi_controller_mem_ops atcspi200_spi_mem_ops = {
++	.supports_op	= atcspi200_spi_mem_supports_op,
++	.adjust_op_size	= atcspi200_spi_mem_adjust_op_size,
++	.exec_op	= atcspi200_spi_mem_exec_op,
++};
++
+ static int atcspi200_spi_set_speed(struct udevice *bus, uint max_hz)
+ {
+ 	struct nds_spi_slave *ns = dev_get_priv(bus);
+@@ -318,13 +529,18 @@
+ 		dev_get_parent_plat(dev);
+ 	struct udevice *bus = dev->parent;
+ 	struct nds_spi_slave *ns = dev_get_priv(bus);
++	int ret;
+ 
+ 	if (slave_plat->cs[0] >= ns->num_cs) {
+ 		printf("Invalid SPI chipselect\n");
+ 		return -EINVAL;
+ 	}
+ 
+-	return __atcspi200_spi_claim_bus(ns);
++	ret = __atcspi200_spi_claim_bus(ns);
++	if (ret)
++		return ret;
++
++	return __atcspi200_spi_select_target(ns, slave_plat->cs[0]);
+ }
+ 
+ static int atcspi200_spi_release_bus(struct udevice *dev)
+@@ -381,6 +597,8 @@
+ 	struct nds_spi_slave *ns = dev_get_priv(bus);
+ 	const void *blob = gd->fdt_blob;
+ 	int node = dev_of_offset(bus);
++	u32 cs_sel, target;
++	int ret;
+ 
+ 	ns->regs = map_physmem(dev_read_addr(bus),
+ 				 sizeof(struct atcspi200_spi_regs),
+@@ -391,6 +609,27 @@
+ 	}
+ 	ns->num_cs = fdtdec_get_int(blob, node, "num-cs", 4);
+ 
++	ns->fixed_target = -1;
++	ret = dev_read_u32(bus, "andestech,cs-select-reg", &cs_sel);
++	if (!ret) {
++		ns->cs_sel = map_physmem(cs_sel, sizeof(u32), MAP_NOCACHE);
++		if (!ns->cs_sel) {
++			printf("%s: could not map cs-select register\n",
++			       __func__);
++			return -EINVAL;
++		}
++	}
++
++	ret = dev_read_u32(bus, "andestech,spi-target", &target);
++	if (!ret) {
++		if (target > 1) {
++			printf("%s: invalid andestech,spi-target %u\n",
++			       __func__, target);
++			return -EINVAL;
++		}
++		ns->fixed_target = target;
++	}
++
+ 	return 0;
+ }
+ 
+@@ -398,6 +637,7 @@
+ 	.claim_bus	= atcspi200_spi_claim_bus,
+ 	.release_bus	= atcspi200_spi_release_bus,
+ 	.xfer		= atcspi200_spi_xfer,
++	.mem_ops	= &atcspi200_spi_mem_ops,
+ 	.set_speed	= atcspi200_spi_set_speed,
+ 	.set_mode	= atcspi200_spi_set_mode,
+ };
+--- a/include/configs/ae350.h
++++ b/include/configs/ae350.h
+@@ -33,7 +33,7 @@
+ /*
+  * Serial console configuration
+  */
+-#define CFG_SYS_NS16550_CLK		19660800
++#define CFG_SYS_NS16550_CLK		100000000
+ 
+ /* Init Stack Pointer */
+ 
+@@ -49,6 +49,10 @@
+ */
+ #define CFG_SYS_FLASH_BANKS_SIZES {0x4000000}
+ 
++#ifndef CONFIG_SYS_MAX_FLASH_SECT
++#define CONFIG_SYS_MAX_FLASH_SECT 16384
++#endif
++
+ /* environments */
+ 
+ /* SPI FLASH */
+--- a/scripts/of_allowlist.txt
++++ b/scripts/of_allowlist.txt
+@@ -1 +1,2 @@
+ # List of boards which are permitted to use OF_HAS_PRIOR_STAGE without OF_BOARD
++ae350
+--- a/cmd/ethdiag.c
++++ b/cmd/ethdiag.c
+@@ -0,0 +1,33 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * ethdiag - dump LiteEth RX/TX diagnostic counters.
++ *
++ * Reads the diagnostic counters kept in the LiteEth driver's private data
++ * (drivers/net/liteeth.c) after a mid-transfer RX stall, when CONFIG_LOG is
++ * off and the driver's debug() output is compiled out.
++ */
++
++#include <command.h>
++#include <dm.h>
++#include <liteeth.h>
++
++static int do_ethdiag(struct cmd_tbl *cmdtp, int flag, int argc,
++		      char *const argv[])
++{
++	struct udevice *dev;
++	int ret;
++
++	ret = uclass_get_device_by_name(UCLASS_ETH, "ethernet@e8000000", &dev);
++	if (ret) {
++		printf("ethdiag: no ethernet@e8000000 device (err=%d)\n", ret);
++		return CMD_RET_FAILURE;
++	}
++
++	printf("ethdiag: %s\n", dev->name);
++	liteeth_diag_dump(dev);
++
++	return CMD_RET_SUCCESS;
++}
++
++U_BOOT_CMD(ethdiag, 1, 0, do_ethdiag,
++	   "dump LiteEth RX/TX diagnostic counters", "");
+--- a/common/zmodem.c
++++ b/common/zmodem.c
+@@ -0,0 +1,850 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * ZMODEM receive support for the U-Boot "loadz" command.
++ *
++ * The protocol primitives and receive state machine are adapted from
++ * lrzsz 0.12.21rc (src/zm.c, src/lrz.c and src/crctab.c):
++ *
++ *   Copyright (C) until 1998 Chuck Forsberg (OMEN Technology Inc)
++ *   Copyright (C) 1996, 1997 Uwe Ohse
++ *   CRC algorithms: Mark G. Mendel / Gary S. Brown (unrestricted use)
++ *
++ * lrzsz is distributed under GPL-2.0-or-later.  The source tarball is
++ * retained in this repository at
++ * misc/ae350-mmu-prep/litex-pr463/br-dl/lrzsz/lrzsz-0.12.21rc.tar.gz
++ * (sha256 4d845f239ddcd86735b5dbf01f3869b072ffb6f6c8aa24c346dc4a3c95453c55).
++ */
++
++#include <console.h>
++#include <linux/string.h>
++#include <linux/types.h>
++#include <stdio.h>
++#include <time.h>
++#include <u-boot/schedule.h>
++#include <zmodem.h>
++
++#define ZPAD		'*'
++#define ZDLE		0x18
++#define ZBIN		'A'
++#define ZHEX		'B'
++#define ZBIN32		'C'
++
++#define ZRQINIT		0
++#define ZRINIT		1
++#define ZSINIT		2
++#define ZACK		3
++#define ZFILE		4
++#define ZSKIP		5
++#define ZNAK		6
++#define ZABORT		7
++#define ZFIN		8
++#define ZRPOS		9
++#define ZDATA		10
++#define ZEOF		11
++#define ZCAN		16
++#define ZFREECNT	17
++
++#define ZCRCE		'h'
++#define ZCRCG		'i'
++#define ZCRCQ		'j'
++#define ZCRCW		'k'
++#define ZRUB0		'l'
++#define ZRUB1		'm'
++
++#define ZP0		0
++#define ZP1		1
++#define ZP2		2
++#define ZP3		3
++
++#define ZF0		3
++#define ZF1		2
++#define ZF2		1
++#define ZF3		0
++
++#define CANFDX		0x01
++#define CANOVIO		0x02
++#define CANFC32		0x20
++
++#define CAN		0x18
++#define XON		0x11
++#define XOFF		0x13
++
++#define GOTOR		0x100
++#define GOTCRCE		(ZCRCE | GOTOR)
++#define GOTCRCG		(ZCRCG | GOTOR)
++#define GOTCRCQ		(ZCRCQ | GOTOR)
++#define GOTCRCW		(ZCRCW | GOTOR)
++#define GOTCAN		(GOTOR | CAN)
++
++#define ZM_TIMEOUT	(-1)
++#define ZM_ERROR	(-2)
++
++#define ZM_CHAR_TIMEOUT_MS	10000
++#define ZM_MAX_RETRIES		10
++#define ZM_MAX_GARBAGE		4096
++#define ZM_MAX_BLOCK		8192
++
++static u8 zmodem_rx_frame;
++static u8 zmodem_rxbuf[ZM_MAX_BLOCK];
++
++static int zmodem_getc(unsigned int timeout_ms)
++{
++	ulong start = get_timer(0);
++
++	for (;;) {
++		if (tstc())
++			return getchar() & 0xff;
++		if (get_timer(start) >= timeout_ms)
++			return ZM_TIMEOUT;
++		schedule();
++	}
++}
++
++static void zmodem_putc(int c)
++{
++	putc((char)c);
++}
++
++static const u16 zmodem_crc16_tab[256] = {
++	0x0000, 0x1021, 0x2042, 0x3063, 0x4084, 0x50a5, 0x60c6, 0x70e7,
++	0x8108, 0x9129, 0xa14a, 0xb16b, 0xc18c, 0xd1ad, 0xe1ce, 0xf1ef,
++	0x1231, 0x0210, 0x3273, 0x2252, 0x52b5, 0x4294, 0x72f7, 0x62d6,
++	0x9339, 0x8318, 0xb37b, 0xa35a, 0xd3bd, 0xc39c, 0xf3ff, 0xe3de,
++	0x2462, 0x3443, 0x0420, 0x1401, 0x64e6, 0x74c7, 0x44a4, 0x5485,
++	0xa56a, 0xb54b, 0x8528, 0x9509, 0xe5ee, 0xf5cf, 0xc5ac, 0xd58d,
++	0x3653, 0x2672, 0x1611, 0x0630, 0x76d7, 0x66f6, 0x5695, 0x46b4,
++	0xb75b, 0xa77a, 0x9719, 0x8738, 0xf7df, 0xe7fe, 0xd79d, 0xc7bc,
++	0x48c4, 0x58e5, 0x6886, 0x78a7, 0x0840, 0x1861, 0x2802, 0x3823,
++	0xc9cc, 0xd9ed, 0xe98e, 0xf9af, 0x8948, 0x9969, 0xa90a, 0xb92b,
++	0x5af5, 0x4ad4, 0x7ab7, 0x6a96, 0x1a71, 0x0a50, 0x3a33, 0x2a12,
++	0xdbfd, 0xcbdc, 0xfbbf, 0xeb9e, 0x9b79, 0x8b58, 0xbb3b, 0xab1a,
++	0x6ca6, 0x7c87, 0x4ce4, 0x5cc5, 0x2c22, 0x3c03, 0x0c60, 0x1c41,
++	0xedae, 0xfd8f, 0xcdec, 0xddcd, 0xad2a, 0xbd0b, 0x8d68, 0x9d49,
++	0x7e97, 0x6eb6, 0x5ed5, 0x4ef4, 0x3e13, 0x2e32, 0x1e51, 0x0e70,
++	0xff9f, 0xefbe, 0xdfdd, 0xcffc, 0xbf1b, 0xaf3a, 0x9f59, 0x8f78,
++	0x9188, 0x81a9, 0xb1ca, 0xa1eb, 0xd10c, 0xc12d, 0xf14e, 0xe16f,
++	0x1080, 0x00a1, 0x30c2, 0x20e3, 0x5004, 0x4025, 0x7046, 0x6067,
++	0x83b9, 0x9398, 0xa3fb, 0xb3da, 0xc33d, 0xd31c, 0xe37f, 0xf35e,
++	0x02b1, 0x1290, 0x22f3, 0x32d2, 0x4235, 0x5214, 0x6277, 0x7256,
++	0xb5ea, 0xa5cb, 0x95a8, 0x8589, 0xf56e, 0xe54f, 0xd52c, 0xc50d,
++	0x34e2, 0x24c3, 0x14a0, 0x0481, 0x7466, 0x6447, 0x5424, 0x4405,
++	0xa7db, 0xb7fa, 0x8799, 0x97b8, 0xe75f, 0xf77e, 0xc71d, 0xd73c,
++	0x26d3, 0x36f2, 0x0691, 0x16b0, 0x6657, 0x7676, 0x4615, 0x5634,
++	0xd94c, 0xc96d, 0xf90e, 0xe92f, 0x99c8, 0x89e9, 0xb98a, 0xa9ab,
++	0x5844, 0x4865, 0x7806, 0x6827, 0x18c0, 0x08e1, 0x3882, 0x28a3,
++	0xcb7d, 0xdb5c, 0xeb3f, 0xfb1e, 0x8bf9, 0x9bd8, 0xabbb, 0xbb9a,
++	0x4a75, 0x5a54, 0x6a37, 0x7a16, 0x0af1, 0x1ad0, 0x2ab3, 0x3a92,
++	0xfd2e, 0xed0f, 0xdd6c, 0xcd4d, 0xbdaa, 0xad8b, 0x9de8, 0x8dc9,
++	0x7c26, 0x6c07, 0x5c64, 0x4c45, 0x3ca2, 0x2c83, 0x1ce0, 0x0cc1,
++	0xef1f, 0xff3e, 0xcf5d, 0xdf7c, 0xaf9b, 0xbfba, 0x8fd9, 0x9ff8,
++	0x6e17, 0x7e36, 0x4e55, 0x5e74, 0x2e93, 0x3eb2, 0x0ed1, 0x1ef0,
++};
++
++static u16 zmodem_crc16(u16 crc, u8 c)
++{
++	return zmodem_crc16_tab[(crc >> 8) & 0xff] ^ (crc << 8) ^ c;
++}
++
++static u32 zmodem_crc32(u32 crc, u8 c)
++{
++	int i;
++
++	crc ^= c;
++	for (i = 0; i < 8; i++)
++		crc = (crc & 1) ? (crc >> 1) ^ 0xedb88320 : crc >> 1;
++
++	return crc;
++}
++
++static int zmodem_hexval(int c)
++{
++	if (c >= '0' && c <= '9')
++		return c - '0';
++	if (c >= 'a' && c <= 'f')
++		return c - 'a' + 10;
++	if (c >= 'A' && c <= 'F')
++		return c - 'A' + 10;
++
++	return -1;
++}
++
++static void zmodem_puthex(int c, u8 *pos)
++{
++	static const char digits[] = "0123456789abcdef";
++
++	pos[0] = digits[(c >> 4) & 0xf];
++	pos[1] = digits[c & 0xf];
++}
++
++static int zmodem_noxrd7(void)
++{
++	for (;;) {
++		int c = zmodem_getc(ZM_CHAR_TIMEOUT_MS);
++
++		if (c < 0)
++			return c;
++		c &= 0x7f;
++		if (c == XON || c == XOFF)
++			continue;
++		return c;
++	}
++}
++
++static int zmodem_gethex(void)
++{
++	int hi = zmodem_noxrd7();
++	int lo;
++
++	if (hi < 0)
++		return hi;
++	lo = zmodem_noxrd7();
++	if (lo < 0)
++		return lo;
++	hi = zmodem_hexval(hi);
++	lo = zmodem_hexval(lo);
++	if (hi < 0 || lo < 0)
++		return ZM_ERROR;
++
++	return (hi << 4) | lo;
++}
++
++static int zmodem_dlread2(int c)
++{
++	int i;
++
++again:
++	if (c != ZDLE) {
++		if (c == XON || c == XOFF || c == (XON | 0x80) ||
++		    c == (XOFF | 0x80)) {
++			c = zmodem_getc(ZM_CHAR_TIMEOUT_MS);
++			if (c < 0)
++				return c;
++			goto again;
++		}
++		return c;
++	}
++
++again2:
++	c = zmodem_getc(ZM_CHAR_TIMEOUT_MS);
++	if (c < 0)
++		return c;
++	for (i = 0; i < 4 && c == CAN; i++) {
++		c = zmodem_getc(ZM_CHAR_TIMEOUT_MS);
++		if (c < 0)
++			return c;
++	}
++
++	switch (c) {
++	case CAN:
++		return GOTCAN;
++	case ZCRCE:
++	case ZCRCG:
++	case ZCRCQ:
++	case ZCRCW:
++		return c | GOTOR;
++	case ZRUB0:
++		return 0x7f;
++	case ZRUB1:
++		return 0xff;
++	case XON:
++	case XOFF:
++	case (XON | 0x80):
++	case (XOFF | 0x80):
++		goto again2;
++	default:
++		if ((c & 0x60) == 0x40)
++			return c ^ 0x40;
++		break;
++	}
++
++	return ZM_ERROR;
++}
++
++static int zmodem_dlread(void)
++{
++	int c = zmodem_getc(ZM_CHAR_TIMEOUT_MS);
++
++	if (c < 0)
++		return c;
++	if (c & 0x60)
++		return c;
++
++	return zmodem_dlread2(c);
++}
++
++static int zmodem_rbhdr(u8 *hdr)
++{
++	int c;
++	int i;
++	int type;
++	u16 crc;
++
++	c = zmodem_dlread();
++	if (c < 0)
++		return c;
++	if (c & ~0xff)
++		return ZM_ERROR;
++	type = c;
++	crc = zmodem_crc16(0, c);
++
++	for (i = 0; i < 4; i++) {
++		c = zmodem_dlread();
++		if (c < 0)
++			return c;
++		if (c & ~0xff)
++			return ZM_ERROR;
++		hdr[i] = c;
++		crc = zmodem_crc16(crc, c);
++	}
++	for (i = 0; i < 2; i++) {
++		c = zmodem_dlread();
++		if (c < 0)
++			return c;
++		if (c & ~0xff)
++			return ZM_ERROR;
++		crc = zmodem_crc16(crc, c);
++	}
++	if (crc)
++		return ZM_ERROR;
++
++	return type;
++}
++
++static int zmodem_rbhdr32(u8 *hdr)
++{
++	int c;
++	int i;
++	int type;
++	u32 crc;
++
++	c = zmodem_dlread();
++	if (c < 0)
++		return c;
++	if (c & ~0xff)
++		return ZM_ERROR;
++	type = c;
++	crc = zmodem_crc32(0xffffffff, c);
++
++	for (i = 0; i < 4; i++) {
++		c = zmodem_dlread();
++		if (c < 0)
++			return c;
++		if (c & ~0xff)
++			return ZM_ERROR;
++		hdr[i] = c;
++		crc = zmodem_crc32(crc, c);
++	}
++	for (i = 0; i < 4; i++) {
++		c = zmodem_dlread();
++		if (c < 0)
++			return c;
++		if (c & ~0xff)
++			return ZM_ERROR;
++		crc = zmodem_crc32(crc, c);
++	}
++	if (crc != 0xdebb20e3)
++		return ZM_ERROR;
++
++	return type;
++}
++
++static int zmodem_rhhdr(u8 *hdr)
++{
++	int c;
++	int i;
++	int type;
++	u16 crc;
++
++	c = zmodem_gethex();
++	if (c < 0)
++		return c;
++	type = c;
++	crc = zmodem_crc16(0, c);
++	for (i = 0; i < 4; i++) {
++		c = zmodem_gethex();
++		if (c < 0)
++			return c;
++		hdr[i] = c;
++		crc = zmodem_crc16(crc, c);
++	}
++	for (i = 0; i < 2; i++) {
++		c = zmodem_gethex();
++		if (c < 0)
++			return c;
++		crc = zmodem_crc16(crc, c);
++	}
++	if (crc)
++		return ZM_ERROR;
++
++	/* Discard the optional CR/LF after a hex header. */
++	c = zmodem_getc(100);
++	if (c == 0x8d || c == '\r')
++		zmodem_getc(100);
++
++	return type;
++}
++
++static int zmodem_gethdr(u8 *hdr)
++{
++	int c;
++	int cancount = 5;
++	unsigned int garbage = 0;
++	int type;
++
++startover:
++	c = zmodem_getc(ZM_CHAR_TIMEOUT_MS);
++	if (c < 0)
++		return c;
++	if (c == CAN)
++		goto got_can;
++	if (c != ZPAD && c != (ZPAD | 0x80)) {
++		if (++garbage > ZM_MAX_GARBAGE)
++			return ZM_ERROR;
++		goto startover;
++	}
++
++	for (;;) {
++		c = zmodem_noxrd7();
++		if (c < 0)
++			return c;
++		if (c != ZPAD)
++			break;
++	}
++	if (c != ZDLE) {
++		if (++garbage > ZM_MAX_GARBAGE)
++			return ZM_ERROR;
++		goto startover;
++	}
++
++	c = zmodem_noxrd7();
++	if (c < 0)
++		return c;
++
++	switch (c) {
++	case ZBIN:
++		zmodem_rx_frame = ZBIN;
++		type = zmodem_rbhdr(hdr);
++		break;
++	case ZBIN32:
++		zmodem_rx_frame = ZBIN32;
++		type = zmodem_rbhdr32(hdr);
++		break;
++	case ZHEX:
++		zmodem_rx_frame = ZHEX;
++		type = zmodem_rhhdr(hdr);
++		break;
++	case CAN:
++		goto got_can;
++	default:
++		if (++garbage > ZM_MAX_GARBAGE)
++			return ZM_ERROR;
++		goto startover;
++	}
++
++	return type;
++
++got_can:
++	if (--cancount <= 0)
++		return ZCAN;
++	c = zmodem_getc(1000);
++	if (c < 0)
++		goto startover;
++	if (c == CAN)
++		goto got_can;
++	if (c == ZCRCW)
++		return ZM_ERROR;
++	goto startover;
++}
++
++static int zmodem_rdata(u8 *buf, int maxlen, int *len)
++{
++	int c;
++	int i;
++	int n = 0;
++	int marker;
++	u16 crc16 = 0;
++	u32 crc32 = 0xffffffff;
++
++	for (;;) {
++		c = zmodem_dlread();
++		if (c < 0)
++			return c;
++		if (c & ~0xff) {
++			if (c == GOTCAN)
++				return ZCAN;
++			marker = c & 0xff;
++			crc16 = zmodem_crc16(crc16, marker);
++			crc32 = zmodem_crc32(crc32, marker);
++			if (zmodem_rx_frame == ZBIN32) {
++				for (i = 0; i < 4; i++) {
++					c = zmodem_dlread();
++					if (c < 0)
++						return c;
++					if (c & ~0xff)
++						return ZM_ERROR;
++					crc32 = zmodem_crc32(crc32, c);
++				}
++				if (crc32 != 0xdebb20e3)
++					return ZM_ERROR;
++			} else {
++				for (i = 0; i < 2; i++) {
++					c = zmodem_dlread();
++					if (c < 0)
++						return c;
++					if (c & ~0xff)
++						return ZM_ERROR;
++					crc16 = zmodem_crc16(crc16, c);
++				}
++				if (crc16)
++					return ZM_ERROR;
++			}
++			*len = n;
++			return marker | GOTOR;
++		}
++		if (n >= maxlen)
++			return ZM_ERROR;
++		buf[n++] = c;
++		crc16 = zmodem_crc16(crc16, c);
++		crc32 = zmodem_crc32(crc32, c);
++	}
++}
++
++static void zmodem_stohdr(u8 *hdr, ulong pos)
++{
++	hdr[ZP0] = pos;
++	hdr[ZP1] = pos >> 8;
++	hdr[ZP2] = pos >> 16;
++	hdr[ZP3] = pos >> 24;
++}
++
++static ulong zmodem_rclhdr(const u8 *hdr)
++{
++	return (ulong)hdr[ZP0] | ((ulong)hdr[ZP1] << 8) |
++	       ((ulong)hdr[ZP2] << 16) | ((ulong)hdr[ZP3] << 24);
++}
++
++static void zmodem_send_hex(u8 type, const u8 *hdr)
++{
++	u8 s[32];
++	u16 crc;
++	int i;
++	int n = 0;
++
++	s[n++] = ZPAD;
++	s[n++] = ZPAD;
++	s[n++] = ZDLE;
++	s[n++] = ZHEX;
++
++	zmodem_puthex(type & 0x7f, &s[n]);
++	n += 2;
++	crc = zmodem_crc16(0, type & 0x7f);
++
++	for (i = 0; i < 4; i++) {
++		zmodem_puthex(hdr[i], &s[n]);
++		n += 2;
++		crc = zmodem_crc16(crc, hdr[i]);
++	}
++	crc = zmodem_crc16(crc, 0);
++	crc = zmodem_crc16(crc, 0);
++	zmodem_puthex(crc >> 8, &s[n]);
++	n += 2;
++	zmodem_puthex(crc, &s[n]);
++	n += 2;
++
++	s[n++] = '\r';
++	s[n++] = '\n';
++	if (type != ZFIN && type != ZACK)
++		s[n++] = XON;
++
++	for (i = 0; i < n; i++)
++		zmodem_putc(s[i]);
++}
++
++static void zmodem_send_zrinit(void)
++{
++	u8 hdr[4] = { 0 };
++
++	zmodem_stohdr(hdr, 0);
++	hdr[ZF0] = CANFC32 | CANFDX | CANOVIO;
++	zmodem_send_hex(ZRINIT, hdr);
++}
++
++static void zmodem_send_pos(u8 type, ulong pos)
++{
++	u8 hdr[4];
++
++	zmodem_stohdr(hdr, pos);
++	zmodem_send_hex(type, hdr);
++}
++
++static void zmodem_send_skip(void)
++{
++	u8 hdr[4] = { 0 };
++
++	zmodem_send_hex(ZSKIP, hdr);
++}
++
++static void zmodem_send_nak(void)
++{
++	u8 hdr[4] = { 0 };
++
++	zmodem_send_hex(ZNAK, hdr);
++}
++
++static void zmodem_send_can(void)
++{
++	int i;
++
++	for (i = 0; i < 5; i++)
++		zmodem_putc(CAN);
++}
++
++static void zmodem_flush(void)
++{
++	while (tstc())
++		getchar();
++}
++
++static void zmodem_ack_bibi(void)
++{
++	u8 hdr[4] = { 0 };
++	int c;
++	int i;
++
++	for (i = 0; i < 3; i++) {
++		zmodem_send_hex(ZFIN, hdr);
++		c = zmodem_getc(2000);
++		if (c == 'O') {
++			zmodem_getc(500);
++			return;
++		}
++		if (c < 0)
++			return;
++	}
++}
++
++static void zmodem_parse_fileinfo(const u8 *buf, int len, char *fname,
++				  size_t fname_len, ulong *size)
++{
++	int i = 0;
++	int j = 0;
++	int start = 0;
++	ulong val = 0;
++
++	if (fname_len)
++		fname[0] = 0;
++
++	while (i < len && buf[i] && i < ZM_MAX_BLOCK) {
++		if (buf[i] == '/')
++			start = j + 1;
++		if ((size_t)(j + 1) < fname_len)
++			fname[j++] = buf[i];
++		i++;
++	}
++	if (fname_len)
++		fname[j] = 0;
++
++	if (start && start < j)
++		memmove(fname, fname + start, j - start + 1);
++
++	if (i < len && buf[i] == 0) {
++		i++;
++		while (i < len && buf[i] >= '0' && buf[i] <= '9') {
++			if (val <= (~0UL - 9) / 10)
++				val = val * 10 + (buf[i] - '0');
++			i++;
++		}
++	}
++
++	*size = val;
++}
++
++static int zmodem_store(void *addr, ulong maxlen, ulong offset,
++			const u8 *buf, int len)
++{
++	if (offset > maxlen || (ulong)len > maxlen - offset)
++		return -1;
++	memcpy((u8 *)addr + offset, buf, len);
++
++	return 0;
++}
++
++int zmodem_receive(void *addr, ulong maxlen, ulong *received, char *fname,
++		   size_t fname_len)
++{
++	u8 hdr[4];
++	ulong offset = 0;
++	ulong filesize = 0;
++	int len;
++	int c;
++	int r;
++	int retry;
++	int zrqinit = 0;
++	int file_done = 0;
++
++	*received = 0;
++	if (fname_len)
++		fname[0] = 0;
++
++	zmodem_flush();
++
++	for (retry = 0; retry < ZM_MAX_RETRIES; retry++) {
++		zmodem_send_zrinit();
++		for (;;) {
++			c = zmodem_gethdr(hdr);
++			switch (c) {
++			case ZRQINIT:
++				if (++zrqinit > ZM_MAX_RETRIES)
++					return -1;
++				zmodem_send_zrinit();
++				continue;
++			case ZSINIT:
++				r = zmodem_rdata(zmodem_rxbuf, ZM_MAX_BLOCK,
++						 &len);
++				if (r == ZCAN)
++					return -1;
++				if (r == GOTCRCW) {
++					u8 ack[4] = { 0 };
++
++					zmodem_stohdr(ack, 1);
++					zmodem_send_hex(ZACK, ack);
++				}
++				continue;
++			case ZFREECNT: {
++				u8 ack[4];
++
++				zmodem_stohdr(ack, 0);
++				zmodem_send_hex(ZACK, ack);
++				continue;
++			}
++			case ZFILE:
++				r = zmodem_rdata(zmodem_rxbuf, ZM_MAX_BLOCK,
++						 &len);
++				if (r == ZCAN)
++					return -1;
++				if (r != GOTCRCW && r != GOTCRCE) {
++					zmodem_send_nak();
++					continue;
++				}
++				zmodem_parse_fileinfo(zmodem_rxbuf, len, fname,
++						      fname_len, &filesize);
++				if (filesize && filesize > maxlen) {
++					zmodem_send_skip();
++					goto finish;
++				}
++				zmodem_send_pos(ZRPOS, 0);
++				goto data;
++			case ZFIN:
++				zmodem_ack_bibi();
++				return -1;
++			case ZCAN:
++				return -1;
++			case ZM_TIMEOUT:
++			case ZM_ERROR:
++				goto next_zrinit;
++			default:
++				continue;
++			}
++		}
++next_zrinit:
++		continue;
++	}
++
++	return -1;
++
++data:
++	for (retry = 0; retry < ZM_MAX_RETRIES; retry++) {
++		c = zmodem_gethdr(hdr);
++		switch (c) {
++		case ZDATA:
++			if (zmodem_rclhdr(hdr) != offset) {
++				zmodem_send_pos(ZRPOS, offset);
++				continue;
++			}
++			for (;;) {
++				r = zmodem_rdata(zmodem_rxbuf, ZM_MAX_BLOCK,
++						 &len);
++				if (r == ZCAN)
++					return -1;
++				if (r == GOTCRCG) {
++					if (zmodem_store(addr, maxlen, offset,
++							 zmodem_rxbuf, len))
++						goto overflow;
++					offset += len;
++					continue;
++				}
++				if (r == GOTCRCQ || r == GOTCRCW ||
++				    r == GOTCRCE) {
++					if (zmodem_store(addr, maxlen, offset,
++							 zmodem_rxbuf, len))
++						goto overflow;
++					offset += len;
++					if (r == GOTCRCE)
++						goto next_header;
++					zmodem_send_pos(ZACK, offset);
++					if (r == GOTCRCW)
++						goto next_header;
++					continue;
++				}
++				zmodem_send_pos(ZRPOS, offset);
++				goto next_header;
++			}
++		case ZEOF:
++			if (zmodem_rclhdr(hdr) != offset) {
++				zmodem_send_pos(ZRPOS, offset);
++				continue;
++			}
++			*received = offset;
++			file_done = 1;
++			zmodem_send_zrinit();
++			goto finish;
++		case ZFIN:
++			*received = offset;
++			zmodem_ack_bibi();
++			return 0;
++		case ZCAN:
++			return -1;
++		case ZM_TIMEOUT:
++		case ZM_ERROR:
++			zmodem_send_pos(ZRPOS, offset);
++			continue;
++		default:
++			continue;
++		}
++next_header:
++		continue;
++	}
++
++	return -1;
++
++overflow:
++	zmodem_send_can();
++	return -1;
++
++finish:
++	for (retry = 0; retry < ZM_MAX_RETRIES; retry++) {
++		c = zmodem_gethdr(hdr);
++		switch (c) {
++		case ZFIN:
++			zmodem_ack_bibi();
++			return 0;
++		case ZFILE:
++			r = zmodem_rdata(zmodem_rxbuf, ZM_MAX_BLOCK, &len);
++			if (r == ZCAN)
++				return file_done ? 0 : -1;
++			if (r == GOTCRCW || r == GOTCRCE)
++				zmodem_send_skip();
++			else
++				zmodem_send_nak();
++			continue;
++		case ZCAN:
++			return file_done ? 0 : -1;
++		case ZM_TIMEOUT:
++			return file_done ? 0 : -1;
++		default:
++			continue;
++		}
++	}
++
++	return file_done ? 0 : -1;
++}
+--- a/drivers/mmc/litex_mmc.c
++++ b/drivers/mmc/litex_mmc.c
+@@ -0,0 +1,604 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * LiteX LiteSDCard MMC driver for U-Boot (driver model, LiteX CSR interface).
++ *
++ * ===========================================================================
++ * NEW LOCAL DRIVER -- NOT PRESENT IN UPSTREAM U-BOOT v2025.01.
++ *
++ * The v2025.01 tree ships the device-tree binding
++ * (dts/upstream/Bindings/mmc/litex,mmc.yaml) and include/linux/litex.h, but
++ * there is NO drivers/mmc/litex_mmc.c. This file is a local port of the Linux
++ * driver (msic/linux-6.14.5-ae350-mmu/drivers/mmc/host/litex_mmc.c, GPL-2.0)
++ * to U-Boot's driver model. Treat it as an unmerged local addition until it is
++ * built and hardware-verified. It is delivered as an apply artifact and does
++ * not modify the checked-in U-Boot tree.
++ * ===========================================================================
++ *
++ * The CSR byte offsets below are copied verbatim from the Linux driver so the
++ * same AE350 LiteSDCard CSR bank works from both operating systems:
++ *
++ *   (struct litex_mmc_host)   litex_read8/16/32()  litex_write8/16/32/64()
++ *   phy    = "phy"            CARDDETECT/CLOCKERDIV/INITIALIZE/WRITESTATUS
++ *   core   = "core"           CMDARG/CMDCMD/CMDSND/CMDRSP/CMDEVT/DATEVT/
++ *                             BLKLEN/BLKCNT
++ *   reader = "reader"         LITEX_BLK2MEM_* (SD -> mem DMA)
++ *   writer = "writer"         LITEX_MEM2BLK_* (mem -> SD DMA)
++ *   irq    = "irq"            LITEX_IRQ_* (status/pending/enable)
++ *
++ * Region bases/sizes are NOT hardcoded here; they come from the DT node
++ * reg/reg-names (see ../dt/ae350-litex-mmc.dtsi) exactly as the Linux driver
++ * maps them with platform_ioremap_resource_byname().
++ *
++ * Interface differences from the Linux driver (documented, not silent):
++ *  - Linux uses threaded/completion IRQs and scatter-gather DMA. U-Boot runs
++ *    single-threaded and its MMC core hands one contiguous buffer per
++ *    transfer, so this port programs the LiteSDCard DMA directly and polls.
++ *  - Linux polls the persistent CMDEVT/DATEVT "done" bits; the same poll is
++ *    used here (LiteSDCard has no per-command clear of those bits).
++ *  - U-Boot's core sends ACMD6 (sd_select_bus_width(), mmc.c) during SD init,
++ *    i.e. before any data transfer, which is what LiteSDCard requires. The
++ *    Linux early-injection is therefore not needed; this port still tracks
++ *    app_cmd/is_bus_width_set so a re-insertion re-arms it if a future core
++ *    revision stops sending it.
++ *  - O-3 (H1 Gate-E runtime evidence): after each completed data transfer the
++ *    driver prints one `DMA_ERROR=%d` token read from the additive sticky
++ *    dma_error status word (reader/writer byte 0x1C; not part of the driver
++ *    contract). The H1 carrier classifies `DMA_ERROR=1` as a fault.
++ *
++ * Build/verify: see ../README.md, ../DESIGN.md, ../verify.py.
++ */
++
++#include <asm/io.h>
++#include <clk.h>
++#include <cpu_func.h>
++#include <dm.h>
++#include <dm/device_compat.h>
++#include <errno.h>
++#include <log.h>
++#include <mmc.h>
++#include <time.h>
++#include <linux/bitops.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/kernel.h>
++#include <linux/log2.h>
++#include <linux/litex.h>
++
++/* --- PHY CSRs (Linux litex_mmc.c:27-30) --- */
++#define LITEX_PHY_CARDDETECT	0x00
++#define LITEX_PHY_CLOCKERDIV	0x04
++#define LITEX_PHY_INITIALIZE	0x08
++#define LITEX_PHY_WRITESTATUS	0x0C
++
++/* --- CORE CSRs (Linux litex_mmc.c:31-38) --- */
++#define LITEX_CORE_CMDARG	0x00
++#define LITEX_CORE_CMDCMD	0x04
++#define LITEX_CORE_CMDSND	0x08
++#define LITEX_CORE_CMDRSP	0x0C
++#define LITEX_CORE_CMDEVT	0x1C
++#define LITEX_CORE_DATEVT	0x20
++#define LITEX_CORE_BLKLEN	0x24
++#define LITEX_CORE_BLKCNT	0x28
++
++/* --- READER CSRs, "BLK2MEM" = SD -> memory DMA (Linux litex_mmc.c:39-43) --- */
++#define LITEX_BLK2MEM_BASE	0x00
++#define LITEX_BLK2MEM_LEN	0x08
++#define LITEX_BLK2MEM_ENA	0x0C
++#define LITEX_BLK2MEM_DONE	0x10
++#define LITEX_BLK2MEM_LOOP	0x14
++
++/* --- WRITER CSRs, "MEM2BLK" = memory -> SD DMA (Linux litex_mmc.c:44-49) --- */
++#define LITEX_MEM2BLK_BASE	0x00
++#define LITEX_MEM2BLK_LEN	0x08
++#define LITEX_MEM2BLK_ENA	0x0C
++#define LITEX_MEM2BLK_DONE	0x10
++#define LITEX_MEM2BLK_LOOP	0x14
++#define LITEX_MEM2BLK		0x18
++
++/*
++ * --- Additive sticky DMA error/timeout status (O-3 runtime evidence) ---
++ * The LiteSDCard glue exposes one extra read-only status word at byte 0x1C in
++ * BOTH the reader and writer regions (gen_litesdcard_glue.py: "(0x1C,
++ * 'dma_error')" -- additive, every driver-contract offset above is unchanged).
++ * It is sticky: bit 0 stays set once a DMA error/timeout occurred.
++ */
++#define LITEX_BLK2MEM_DMA_ERROR	0x1C
++#define LITEX_MEM2BLK_DMA_ERROR	0x1C
++
++/* --- IRQ CSRs (Linux litex_mmc.c:50-52) --- */
++#define LITEX_IRQ_STATUS	0x00
++#define LITEX_IRQ_PENDING	0x04
++#define LITEX_IRQ_ENABLE	0x08
++
++/* Command packet fields written to LITEX_CORE_CMDCMD. */
++#define SD_CTL_DATA_XFER_NONE	0
++#define SD_CTL_DATA_XFER_READ	1
++#define SD_CTL_DATA_XFER_WRITE	2
++
++#define SD_CTL_RESP_NONE	0
++#define SD_CTL_RESP_SHORT	1
++#define SD_CTL_RESP_LONG	2
++#define SD_CTL_RESP_SHORT_BUSY	3
++
++/* Event bits in CMDEVT/DATEVT and the DMA DONE registers. */
++#define SD_BIT_DONE		BIT(0)
++#define SD_BIT_WR_ERR		BIT(1)
++#define SD_BIT_TIMEOUT		BIT(2)
++#define SD_BIT_CRC_ERR		BIT(3)
++
++#define SD_SLEEP_US		5
++#define SD_TIMEOUT_MS		20
++/* r33 (2026-10-11): data commands (CMD17/18/24/25) hold CMDEVT busy until the
++ * WHOLE data phase completes, which the core runs as per-block transactions
++ * (data + the SD card's per-block CRC token/busy-release; the card may hold
++ * busy up to ~250 ms per block).  The 20 ms poll + 3 mid-flight retries
++ * (~64-80 ms budget) abandoned legitimate multi-block commands, after which
++ * the core keeps running the command and every new command is dropped until
++ * it finishes (the observed 256/512-block "write death"; see
++ * reported failure).  Data commands now get a
++ * long first-wait budget and no mid-flight re-issue. */
++#define SD_DATA_TIMEOUT_MS	10000
++#define LITEX_MMC_CMD_RETRIES	3
++
++/* LiteSDCard only supports 4-bit bus width. */
++#define LITEX_MMC_BUS_WIDTH_4	2
++
++/* Fallback LiteSDCard ref_clk when CONFIG_CLK is unavailable or unset. */
++#define LITEX_MMC_DEFAULT_REF_CLK	100000000U
++
++#define LITEX_MMC_F_MIN		12500000U
++#define LITEX_MMC_F_MAX		50000000U
++
++struct litex_mmc_plat {
++	struct mmc_config cfg;
++	struct mmc mmc;
++};
++
++struct litex_mmc_priv {
++	void __iomem *sdphy;
++	void __iomem *sdcore;
++	void __iomem *sdreader;
++	void __iomem *sdwriter;
++	void __iomem *sdirq;
++
++	unsigned int ref_clk;
++	unsigned int sd_clk;
++
++	u32 resp[4];
++	u16 rca;
++
++	bool is_bus_width_set;
++	bool app_cmd;
++};
++
++/*
++ * Poll a LiteX 8-bit event register until @mask is set or the timeout expires.
++ * Replaces Linux readx_poll_timeout(litex_read8, ...).
++ */
++static int litex_mmc_poll8_ms(void __iomem *reg, u8 mask, u8 *evtp,
++			      unsigned int timeout_ms)
++{
++	ulong start = get_timer(0);
++	u8 evt;
++
++	for (;;) {
++		evt = litex_read8(reg);
++		if (evt & mask) {
++			if (evtp)
++				*evtp = evt;
++			return 0;
++		}
++		if (get_timer(start) >= timeout_ms)
++			return -ETIMEDOUT;
++		udelay(SD_SLEEP_US);
++	}
++}
++
++static int litex_mmc_poll8(void __iomem *reg, u8 mask, u8 *evtp)
++{
++	return litex_mmc_poll8_ms(reg, mask, evtp, SD_TIMEOUT_MS);
++}
++
++/* Mirror of Linux litex_mmc_sdcard_wait_done(). */
++static int litex_mmc_wait_done_ms(void __iomem *reg, u8 *evtp,
++				  unsigned int timeout_ms)
++{
++	u8 evt = 0;
++	int ret;
++
++	ret = litex_mmc_poll8_ms(reg, SD_BIT_DONE, &evt, timeout_ms);
++	if (ret)
++		return ret;
++	if (evt == SD_BIT_DONE)
++		return 0;
++	if (evt & SD_BIT_WR_ERR)
++		return -EIO;
++	if (evt & SD_BIT_TIMEOUT)
++		return -ETIMEDOUT;
++	if (evt & SD_BIT_CRC_ERR)
++		return -EILSEQ;
++	log_err("litex_mmc: unknown event 0x%x\n", evt);
++	return -EINVAL;
++}
++
++static int litex_mmc_wait_done(void __iomem *reg, u8 *evtp)
++{
++	return litex_mmc_wait_done_ms(reg, evtp, SD_TIMEOUT_MS);
++}
++
++/* Mirror of Linux litex_mmc_setclk(). */
++static void litex_mmc_setclk(struct litex_mmc_priv *priv, unsigned int freq)
++{
++	u32 div;
++
++	div = freq ? priv->ref_clk / freq : 256U;
++	div = roundup_pow_of_two(div);
++	div = clamp(div, 2U, 256U);
++
++	debug("litex_mmc: clk %u -> ref %u / div %u\n",
++	      freq, priv->ref_clk, div);
++	litex_write16(priv->sdphy + LITEX_PHY_CLOCKERDIV, div);
++	priv->sd_clk = freq;
++}
++
++/*
++ * Low-level command issue (Linux litex_mmc_send_cmd(), lines 123-188, without
++ * the Linux IRQ/completion path). Fills priv->resp and returns the host status.
++ */
++static int litex_mmc_send_cmd_raw(struct litex_mmc_priv *priv, u8 opcode,
++				  u32 arg, u8 response_len, u8 transfer)
++{
++	int ret;
++
++	litex_write32(priv->sdcore + LITEX_CORE_CMDARG, arg);
++	litex_write32(priv->sdcore + LITEX_CORE_CMDCMD,
++		      (u32)opcode << 8 | (u32)transfer << 5 | response_len);
++	litex_write8(priv->sdcore + LITEX_CORE_CMDSND, 1);
++
++	/* r33: data commands need a budget that covers the whole multi-block
++	 * data phase (per-block CRC token + card busy); others keep 20 ms. */
++	ret = litex_mmc_wait_done_ms(priv->sdcore + LITEX_CORE_CMDEVT, NULL,
++			(transfer != SD_CTL_DATA_XFER_NONE) ?
++			SD_DATA_TIMEOUT_MS : SD_TIMEOUT_MS);
++	if (ret) {
++		log_err("litex_mmc: cmd %u error %d\n", opcode, ret);
++		return ret;
++	}
++
++	if (response_len != SD_CTL_RESP_NONE) {
++		/*
++		 * LiteSDCard packs the 128-bit CMDRSP as four 32-bit words;
++		 * read them with litex_read32() so the endianness handling is
++		 * identical to the Linux driver's memcpy_fromio() semantics.
++		 */
++		priv->resp[0] = litex_read32(priv->sdcore + LITEX_CORE_CMDRSP + 0x0);
++		priv->resp[1] = litex_read32(priv->sdcore + LITEX_CORE_CMDRSP + 0x4);
++		priv->resp[2] = litex_read32(priv->sdcore + LITEX_CORE_CMDRSP + 0x8);
++		priv->resp[3] = litex_read32(priv->sdcore + LITEX_CORE_CMDRSP + 0xC);
++	}
++
++	if (!priv->app_cmd && opcode == SD_CMD_SEND_RELATIVE_ADDR)
++		priv->rca = (priv->resp[3] >> 16);
++
++	priv->app_cmd = (opcode == MMC_CMD_APP_CMD);
++
++	return 0;
++}
++
++static int litex_mmc_send_app_cmd(struct litex_mmc_priv *priv)
++{
++	return litex_mmc_send_cmd_raw(priv, MMC_CMD_APP_CMD, priv->rca << 16,
++				      SD_CTL_RESP_SHORT,
++				      SD_CTL_DATA_XFER_NONE);
++}
++
++static int litex_mmc_send_set_bus_w_cmd(struct litex_mmc_priv *priv, u32 width)
++{
++	return litex_mmc_send_cmd_raw(priv, SD_CMD_APP_SET_BUS_WIDTH, width,
++				      SD_CTL_RESP_SHORT,
++				      SD_CTL_DATA_XFER_NONE);
++}
++
++/* Mirror of Linux litex_mmc_set_bus_width() (lines 202-233). */
++static int litex_mmc_set_bus_width(struct litex_mmc_priv *priv)
++{
++	bool app_cmd_sent;
++	int ret;
++
++	if (priv->is_bus_width_set)
++		return 0;
++
++	app_cmd_sent = priv->app_cmd;
++	if (!app_cmd_sent) {
++		ret = litex_mmc_send_app_cmd(priv);
++		if (ret)
++			return ret;
++	}
++
++	/* LiteSDCard only supports 4-bit bus width. */
++	ret = litex_mmc_send_set_bus_w_cmd(priv, LITEX_MMC_BUS_WIDTH_4);
++	if (ret)
++		return ret;
++
++	if (app_cmd_sent) {
++		ret = litex_mmc_send_app_cmd(priv);
++		if (ret)
++			return ret;
++	}
++
++	priv->is_bus_width_set = true;
++	return 0;
++}
++
++/* Mirror of Linux litex_mmc_response_len() (lines 280-289). */
++static u8 litex_mmc_response_len(const struct mmc_cmd *cmd)
++{
++	if (cmd->resp_type & MMC_RSP_136)
++		return SD_CTL_RESP_LONG;
++	if (!(cmd->resp_type & MMC_RSP_PRESENT))
++		return SD_CTL_RESP_NONE;
++	if (cmd->resp_type & MMC_RSP_BUSY)
++		return SD_CTL_RESP_SHORT_BUSY;
++	return SD_CTL_RESP_SHORT;
++}
++
++/*
++ * Program the LiteSDCard DMA engine for @data (Linux litex_mmc_do_dma(),
++ * lines 291-336, without the SG bounce buffer: U-Boot buffers are contiguous).
++ *
++ * LIMIT: the caller's buffer must not share a cache line with unrelated data,
++ * because the RISC-V cache maintenance operates on whole lines. The U-Boot mmc
++ * block layer normally passes a dedicated, cache-line-friendly bounce buffer;
++ * if that ever changes, add an aligned bounce buffer here.
++ */
++static int litex_mmc_do_dma(struct litex_mmc_priv *priv, struct mmc_data *data,
++			    u8 *transfer)
++{
++	unsigned int len = data->blocks * data->blocksize;
++	u64 dma;
++
++	if (!len)
++		return -EINVAL;
++
++	if (data->flags & MMC_DATA_READ) {
++		dma = (u64)virt_to_phys(data->dest);
++		/* Drop stale dirty lines before the DMA overwrites the buffer. */
++		invalidate_dcache_range((ulong)data->dest,
++					(ulong)data->dest + len);
++		litex_write8(priv->sdreader + LITEX_BLK2MEM_ENA, 0);
++		litex_write64(priv->sdreader + LITEX_BLK2MEM_BASE, dma);
++		litex_write32(priv->sdreader + LITEX_BLK2MEM_LEN, len);
++		litex_write8(priv->sdreader + LITEX_BLK2MEM_ENA, 1);
++		*transfer = SD_CTL_DATA_XFER_READ;
++	} else if (data->flags & MMC_DATA_WRITE) {
++		dma = (u64)virt_to_phys((void *)data->src);
++		flush_dcache_range((ulong)data->src, (ulong)data->src + len);
++		litex_write8(priv->sdwriter + LITEX_MEM2BLK_ENA, 0);
++		litex_write64(priv->sdwriter + LITEX_MEM2BLK_BASE, dma);
++		litex_write32(priv->sdwriter + LITEX_MEM2BLK_LEN, len);
++		litex_write8(priv->sdwriter + LITEX_MEM2BLK_ENA, 1);
++		*transfer = SD_CTL_DATA_XFER_WRITE;
++	} else {
++		*transfer = SD_CTL_DATA_XFER_NONE;
++		return -EINVAL;
++	}
++
++	litex_write16(priv->sdcore + LITEX_CORE_BLKLEN, data->blocksize);
++	litex_write32(priv->sdcore + LITEX_CORE_BLKCNT, data->blocks);
++	return 0;
++}
++
++static bool litex_mmc_card_present(struct litex_mmc_priv *priv)
++{
++	return !litex_read8(priv->sdphy + LITEX_PHY_CARDDETECT);
++}
++
++/* --- struct dm_mmc_ops --- */
++
++static int litex_mmc_send_cmd(struct udevice *dev, struct mmc_cmd *cmd,
++			      struct mmc_data *data)
++{
++	struct litex_mmc_priv *priv = dev_get_priv(dev);
++	u8 response_len = litex_mmc_response_len(cmd);
++	u8 transfer = SD_CTL_DATA_XFER_NONE;
++	unsigned int retries = LITEX_MMC_CMD_RETRIES;
++	int ret;
++
++	if (!litex_mmc_card_present(priv))
++		return -ENOMEDIUM;
++
++	if (data) {
++		ret = litex_mmc_set_bus_width(priv);
++		if (ret)
++			return ret;
++
++		ret = litex_mmc_do_dma(priv, data, &transfer);
++		if (ret)
++			return ret;
++	}
++
++	/* r33: no mid-flight re-issue for data commands (it cannot re-arm the
++	 * in-flight transfer and only delays the wait; the long first budget
++	 * above covers the honest duration). */
++	if (transfer != SD_CTL_DATA_XFER_NONE)
++		retries = 0;
++	do {
++		ret = litex_mmc_send_cmd_raw(priv, cmd->cmdidx, cmd->cmdarg,
++					     response_len, transfer);
++	} while (ret && retries-- > 0);
++
++	if (ret) {
++		priv->is_bus_width_set = false;
++		return ret;
++	}
++
++	if (response_len == SD_CTL_RESP_SHORT) {
++		cmd->response[0] = priv->resp[3];
++		cmd->response[1] = priv->resp[2] & 0xFF;
++	} else if (response_len == SD_CTL_RESP_LONG) {
++		cmd->response[0] = priv->resp[0];
++		cmd->response[1] = priv->resp[1];
++		cmd->response[2] = priv->resp[2];
++		cmd->response[3] = priv->resp[3];
++	}
++
++	if (transfer == SD_CTL_DATA_XFER_NONE)
++		return 0;
++
++	ret = litex_mmc_wait_done(priv->sdcore + LITEX_CORE_DATEVT, NULL);
++	if (ret) {
++		log_err("litex_mmc: data xfer (cmd %u) error %d\n",
++			cmd->cmdidx, ret);
++		return ret;
++	}
++
++	/* Wait for the reader/writer DMA engine to finish. */
++	{
++		void __iomem *done = (transfer == SD_CTL_DATA_XFER_READ) ?
++			priv->sdreader + LITEX_BLK2MEM_DONE :
++			priv->sdwriter + LITEX_MEM2BLK_DONE;
++
++		ret = litex_mmc_poll8(done, SD_BIT_DONE, NULL);
++	}
++	if (ret) {
++		log_err("litex_mmc: DMA (cmd %u) timeout\n", cmd->cmdidx);
++		return ret;
++	}
++
++	if (transfer == SD_CTL_DATA_XFER_READ) {
++		unsigned int len = data->blocks * data->blocksize;
++
++		invalidate_dcache_range((ulong)data->dest,
++					(ulong)data->dest + len);
++	}
++
++	/*
++	 * O-3 runtime evidence (H1 Gate-E): exactly one GPROBE-style token per
++	 * completed transfer check. The reader/writer dma_error status word is
++	 * NOT part of the driver contract; the carrier classifier maps
++	 * "DMA_ERROR=1" (sticky bit set) to H1_FAIL and "DMA_ERROR=0" neutral.
++	 */
++	{
++		void __iomem *dmaerr = (transfer == SD_CTL_DATA_XFER_READ) ?
++			priv->sdreader + LITEX_BLK2MEM_DMA_ERROR :
++			priv->sdwriter + LITEX_MEM2BLK_DMA_ERROR;
++
++		printf("DMA_ERROR=%d\n", (litex_read8(dmaerr) & 0x1) ? 1 : 0);
++	}
++
++	return 0;
++}
++
++static int litex_mmc_set_ios(struct udevice *dev)
++{
++	struct litex_mmc_plat *plat = dev_get_plat(dev);
++	struct litex_mmc_priv *priv = dev_get_priv(dev);
++	struct mmc *mmc = &plat->mmc;
++
++	/*
++	 * LiteSDCard only supports 4-bit bus width; ignore mmc->bus_width and
++	 * only track the clock, as the Linux driver does.
++	 */
++	if (mmc->clock != priv->sd_clk)
++		litex_mmc_setclk(priv, mmc->clock);
++
++	return 0;
++}
++
++static int litex_mmc_get_cd(struct udevice *dev)
++{
++	struct litex_mmc_priv *priv = dev_get_priv(dev);
++	int ret = !litex_read8(priv->sdphy + LITEX_PHY_CARDDETECT);
++
++	if (ret)
++		return ret;
++
++	/* Ensure the bus width is re-armed on (re)insertion. */
++	priv->is_bus_width_set = false;
++	return 0;
++}
++
++static const struct dm_mmc_ops litex_mmc_ops = {
++	.send_cmd = litex_mmc_send_cmd,
++	.set_ios = litex_mmc_set_ios,
++	.get_cd = litex_mmc_get_cd,
++};
++
++static int litex_mmc_of_to_plat(struct udevice *dev)
++{
++	struct litex_mmc_priv *priv = dev_get_priv(dev);
++
++	priv->sdphy = dev_remap_addr_name(dev, "phy");
++	priv->sdcore = dev_remap_addr_name(dev, "core");
++	priv->sdreader = dev_remap_addr_name(dev, "reader");
++	priv->sdwriter = dev_remap_addr_name(dev, "writer");
++	priv->sdirq = dev_remap_addr_name(dev, "irq");
++
++	if (!priv->sdphy || !priv->sdcore || !priv->sdreader ||
++	    !priv->sdwriter || !priv->sdirq) {
++		dev_err(dev, "litex_mmc: cannot map phy/core/reader/writer/irq\n");
++		return -EINVAL;
++	}
++
++	priv->ref_clk = LITEX_MMC_DEFAULT_REF_CLK;
++#if CONFIG_IS_ENABLED(CLK)
++	{
++		struct clk clk;
++
++		if (!clk_get_by_index(dev, 0, &clk))
++			priv->ref_clk = clk_get_rate(&clk);
++	}
++#endif
++	priv->sd_clk = 0;
++	priv->is_bus_width_set = false;
++	priv->app_cmd = false;
++
++	return 0;
++}
++
++static int litex_mmc_bind(struct udevice *dev)
++{
++	struct litex_mmc_plat *plat = dev_get_plat(dev);
++	struct mmc_config *cfg = &plat->cfg;
++
++	cfg->name = dev->name;
++	cfg->host_caps = MMC_MODE_4BIT | MMC_MODE_HS;
++	cfg->voltages = MMC_VDD_32_33 | MMC_VDD_33_34;
++	cfg->f_min = LITEX_MMC_F_MIN;
++	cfg->f_max = LITEX_MMC_F_MAX;
++	cfg->b_max = 512;
++
++	return mmc_bind(dev, &plat->mmc, cfg);
++}
++
++static int litex_mmc_probe(struct udevice *dev)
++{
++	struct litex_mmc_plat *plat = dev_get_plat(dev);
++	struct litex_mmc_priv *priv = dev_get_priv(dev);
++	struct mmc_uclass_priv *upriv = dev_get_uclass_priv(dev);
++
++	upriv->mmc = &plat->mmc;
++
++	/* Ensure both DMA bus masters are disabled until a transfer. */
++	litex_write8(priv->sdreader + LITEX_BLK2MEM_ENA, 0);
++	litex_write8(priv->sdwriter + LITEX_MEM2BLK_ENA, 0);
++
++	return 0;
++}
++
++static const struct udevice_id litex_mmc_ids[] = {
++	{ .compatible = "litex,mmc" },
++	{ /* sentinel */ }
++};
++
++U_BOOT_DRIVER(litex_mmc) = {
++	.name = "litex_mmc",
++	.id = UCLASS_MMC,
++	.of_match = litex_mmc_ids,
++	.of_to_plat = litex_mmc_of_to_plat,
++	.bind = litex_mmc_bind,
++	.probe = litex_mmc_probe,
++	.ops = &litex_mmc_ops,
++	.plat_auto = sizeof(struct litex_mmc_plat),
++	.priv_auto = sizeof(struct litex_mmc_priv),
++};
+--- a/include/liteeth.h
++++ b/include/liteeth.h
+@@ -0,0 +1,13 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * LiteX LiteEth Ethernet driver diagnostic interface.
++ */
++
++#ifndef __LITEETH_H__
++#define __LITEETH_H__
++
++struct udevice;
++
++void liteeth_diag_dump(struct udevice *dev);
++
++#endif /* __LITEETH_H__ */
+--- a/include/zmodem.h
++++ b/include/zmodem.h
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++#ifndef __ZMODEM_H
++#define __ZMODEM_H
++
++#include <linux/types.h>
++
++int zmodem_receive(void *addr, ulong maxlen, ulong *received, char *fname,
++		   size_t fname_len);
++
++#endif /* __ZMODEM_H */

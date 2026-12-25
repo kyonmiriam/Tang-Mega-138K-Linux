@@ -1,0 +1,13 @@
+# Author: Rosemary_HSN
+config BR2_PACKAGE_P7ZIP_FULL
+	bool "p7zip full 7z"
+	depends on BR2_INSTALL_LIBSTDCPP
+	depends on BR2_TOOLCHAIN_HAS_THREADS
+	depends on BR2_USE_WCHAR
+	depends on BR2_USE_MMU
+	select BR2_PACKAGE_AE350_SYNC
+	help
+	  Full p7zip 17.05 7z binary and its 7z.so/Codecs payload.  This
+	  external package links the AE350 primed LR/SC shim instead of
+	  using an A-enabled build.  The stock p7zip package is separate
+	  and remains disabled.

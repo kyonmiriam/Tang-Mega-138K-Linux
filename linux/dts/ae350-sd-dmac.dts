@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: GPL-2.0+
+/*
+ * AE350 LiteSD hard-DMAC device tree.
+ *
+ * The canonical ae350.dts keeps the atcdmac300 controller disabled and the
+ * LiteSDCard node at its five built-in DMA regions.  This variant enables the
+ * controller and gives litex_mmc the AHB data FIFO endpoint plus the two
+ * dmaengine channels (request selectors 11/12) used by
+ * drivers/mmc/host/litex_mmc.c.
+ *
+ * Use only with a fabric that implements the hard-DMAC FIFO path.  This
+ * variant is for the noDMA fabric: the built-in block2mem/mem2block
+ * frontend is absent, so the driver fails closed if hard DMA is unavailable.
+ */
+
+#include "ae350.dts"
+
+&dmac0 {
+	status = "okay";
+};
+
+&litex_mmc {
+	reg = <0xf8000000 0x100>,	/* phy    */
+	      <0xf8000100 0x100>,	/* core   */
+	      <0xf8000200 0x100>,	/* reader */
+	      <0xf8000300 0x100>,	/* writer */
+	      <0xf8000400 0x100>,	/* irq    */
+	      <0xe8007000 0x8>;		/* data: TX +0, RX +4 */
+	reg-names = "phy", "core", "reader", "writer", "irq", "data";
+
+	dmas = <&dmac0 11>, <&dmac0 12>;
+	dma-names = "tx", "rx";
+	litex,hard-dma-only;
+};

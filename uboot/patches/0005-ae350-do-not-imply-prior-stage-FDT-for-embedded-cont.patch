@@ -1,0 +1,29 @@
+From 7661cab151bb557fa6df474581ac1d5d2908a8de Mon Sep 17 00:00:00 2001
+From: AE350 maintainers <ae350@localhost>
+Date: Mon, 2 Nov 2026 17:06:32 +0900
+Subject: [PATCH 05/12] ae350: do not imply prior-stage FDT for embedded
+ control DTB
+
+---
+ board/andestech/ae350/Kconfig | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/board/andestech/ae350/Kconfig b/board/andestech/ae350/Kconfig
+index 0f143aaf..32934686 100644
+--- a/board/andestech/ae350/Kconfig
++++ b/board/andestech/ae350/Kconfig
+@@ -39,8 +39,8 @@ config BOARD_SPECIFIC_OPTIONS # dummy
+ 	imply SMP
+ 	imply SPL_RAM_SUPPORT
+ 	imply SPL_RAM_DEVICE
+-	# The active AE350 build uses an embedded control DTB (OF_EMBED).
+-	# Only declare a prior-stage FDT when OF_BOARD is the provider.
+-	imply OF_HAS_PRIOR_STAGE if OF_BOARD
++	# The active AE350 build uses an embedded control DTB (OF_EMBED);
++	# no prior-stage FDT provider is used, so do not imply
++	# OF_HAS_PRIOR_STAGE.  OF_BOARD is intentionally not set.
+ 
+ endif
+-- 
+2.56.1
+

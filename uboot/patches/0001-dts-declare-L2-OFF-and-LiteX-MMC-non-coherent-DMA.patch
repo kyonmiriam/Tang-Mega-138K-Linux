@@ -1,0 +1,53 @@
+From 14414c22c37852a5b26063ddadfa917d950a9f69 Mon Sep 17 00:00:00 2001
+From: AE350 maintainers <ae350@localhost>
+Date: Sun, 1 Nov 2026 21:27:50 +0900
+Subject: [PATCH 01/12] dts: declare L2=OFF and LiteX MMC non-coherent DMA
+
+Authoritative Gowin AE350 documents define L1 only; remove the reference L2 node and CPU next-level-cache link. Mark the LiteX MMC DMA path dma-noncoherent for the A25 L1 CMO backend.
+---
+ arch/riscv/dts/ae350_32.dts | 15 ++-------------
+ 1 file changed, 2 insertions(+), 13 deletions(-)
+
+diff --git a/arch/riscv/dts/ae350_32.dts b/arch/riscv/dts/ae350_32.dts
+index d2534599..ceb913b6 100644
+--- a/arch/riscv/dts/ae350_32.dts
++++ b/arch/riscv/dts/ae350_32.dts
+@@ -40,7 +40,7 @@
+ 			i-cache-line-size = <32>;
+ 			d-cache-size = <0x8000>;
+ 			d-cache-line-size = <32>;
+-			next-level-cache = <&L2>;
++			/* L2=OFF: official AE350 documents define L1 only. */
+ 			CPU0_intc: interrupt-controller {
+ 				#interrupt-cells = <1>;
+ 				interrupt-controller;
+@@ -49,18 +49,6 @@
+ 		};
+ 	};
+ 
+-	L2: l2-cache@e0500000 {
+-		compatible = "cache";
+-		cache-level = <2>;
+-		cache-size = <0x40000>;
+-		reg = <0xe0500000 0x40000>;
+-		andes,inst-prefetch = <3>;
+-		andes,data-prefetch = <3>;
+-		/* The value format is <XRAMOCTL XRAMICTL> */
+-		andes,tag-ram-ctl = <0 0>;
+-		andes,data-ram-ctl = <0 0>;
+-	};
+-
+ 	memory@0 {
+ 		device_type = "memory";
+ 		reg = <0x00000000 0x40000000>;
+@@ -187,6 +175,7 @@
+ 		max-frequency = <50000000>;
+ 		cap-sd-highspeed;
+ 		no-1-8-v;
++		dma-noncoherent;
+ 		status = "okay";
+ 	};
+ 
+-- 
+2.56.1
+

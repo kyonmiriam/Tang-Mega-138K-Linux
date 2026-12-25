@@ -1,0 +1,34 @@
+From 560901a7228ee9428c1d8013fc35e6f5bb6debdb Mon Sep 17 00:00:00 2001
+From: AE350 maintainers <ae350@localhost>
+Date: Mon, 2 Nov 2026 18:02:37 +0900
+Subject: [PATCH 08/12] riscv: skip board FDT expansion when control DTB is
+ embedded
+
+---
+ arch/riscv/lib/fdt_fixup.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/arch/riscv/lib/fdt_fixup.c b/arch/riscv/lib/fdt_fixup.c
+index 34d1f7fa..e65529a2 100644
+--- a/arch/riscv/lib/fdt_fixup.c
++++ b/arch/riscv/lib/fdt_fixup.c
+@@ -7,6 +7,7 @@
+ #define LOG_CATEGORY LOGC_ARCH
+ 
+ #include <fdt_support.h>
++#include <fdtdec.h>
+ #include <log.h>
+ #include <mapmem.h>
+ #include <asm/global_data.h>
+@@ -112,7 +113,7 @@ int riscv_board_reserved_mem_fixup(void *fdt)
+ 	 * control DTB and are copied to the external Linux DTB by
+ 	 * arch_fixup_fdt().
+ 	 */
+-	if (!gd->arch.firmware_fdt_addr)
++	if (!gd->arch.firmware_fdt_addr || gd->fdt_src == FDTSRC_EMBED)
+ 		return 0;
+ 
+ 	src_fdt_addr = map_sysmem(gd->arch.firmware_fdt_addr, 0);
+-- 
+2.56.1
+

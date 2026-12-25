@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Author: Rosemary_HSN
+case "$1" in
+start)
+	if command -v rfkill >/dev/null 2>&1; then
+		rfkill block all 2>/dev/null || true
+	fi
+	;;
+stop|restart|reload) ;;
+*) echo "Usage: $0 {start|stop|restart|reload}" >&2; exit 1 ;;
+esac
+exit 0

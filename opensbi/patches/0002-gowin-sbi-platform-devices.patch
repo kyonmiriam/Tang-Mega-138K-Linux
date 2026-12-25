@@ -1,0 +1,159 @@
+diff --git a/platform/generic/configs/gowin_ae350_sbi_defconfig b/platform/generic/configs/gowin_ae350_sbi_defconfig
+new file mode 100644
+index 0000000..f64a452
+--- /dev/null
++++ b/platform/generic/configs/gowin_ae350_sbi_defconfig
+@@ -0,0 +1,11 @@
++CONFIG_PLATFORM_GOWIN_AE350=y
++CONFIG_FDT_IRQCHIP=y
++CONFIG_FDT_IRQCHIP_PLIC=y
++CONFIG_FDT_SERIAL=y
++CONFIG_FDT_SERIAL_UART8250=y
++CONFIG_FDT_TIMER=y
++CONFIG_FDT_TIMER_PLMT=y
++CONFIG_FDT_IPI=y
++CONFIG_FDT_IPI_PLICSW=y
++
++CONFIG_ANDES_PMU=y
+diff --git a/platform/generic/gowin/ae350_platform.c b/platform/generic/gowin/ae350_platform.c
+new file mode 100644
+index 0000000..bb77959
+--- /dev/null
++++ b/platform/generic/gowin/ae350_platform.c
+@@ -0,0 +1,23 @@
++/*
++ * SPDX-License-Identifier: BSD-2-Clause
++ *
++ * Gowin AE350 platform device glue.
++ */
++
++#include <andes/andes_pmu.h>
++#include <platform_override.h>
++
++void gowin_ae350_poweroff_init(void);
++
++void gowin_ae350_pmu_early_init(void)
++{
++#ifdef CONFIG_ANDES_PMU
++	generic_platform_ops.extensions_init = andes_pmu_extensions_init;
++	generic_platform_ops.pmu_init = andes_pmu_init;
++#endif
++}
++
++void gowin_ae350_platform_init(void)
++{
++	gowin_ae350_poweroff_init();
++}
+diff --git a/platform/generic/gowin/ae350_poweroff.c b/platform/generic/gowin/ae350_poweroff.c
+new file mode 100644
+index 0000000..110f611
+--- /dev/null
++++ b/platform/generic/gowin/ae350_poweroff.c
+@@ -0,0 +1,63 @@
++/*
++ * SPDX-License-Identifier: BSD-2-Clause
++ *
++ * AE350 SMU-backed SBI shutdown backend.
++ */
++
++#include <sbi/riscv_io.h>
++#include <sbi/sbi_console.h>
++#include <sbi/sbi_ecall_interface.h>
++#include <sbi/sbi_hart.h>
++#include <sbi/sbi_system.h>
++
++#define AE350_SMU_BASE			0xF0100000UL
++#define AE350_SMU_SYSTEMVER		0x000
++#define AE350_SMU_SMUCR			0x014
++
++#define AE350_SMU_ID			0x414535
++#define AE350_SMUCR_POWER_OFF		0x5A
++
++static inline void ae350_smu_fence(void)
++{
++#ifdef __riscv
++	__asm__ __volatile__("fence iorw, iorw" ::: "memory");
++#endif
++}
++
++static int ae350_smu_poweroff_check(u32 type, u32 reason)
++{
++	(void)reason;
++
++	return type == SBI_SRST_RESET_TYPE_SHUTDOWN ? 1 : 0;
++}
++
++static void ae350_smu_poweroff(u32 type, u32 reason)
++{
++	(void)type;
++	(void)reason;
++
++	writel(AE350_SMUCR_POWER_OFF,
++	       (volatile void *)(AE350_SMU_BASE + AE350_SMU_SMUCR));
++	ae350_smu_fence();
++
++	sbi_hart_hang();
++}
++
++static struct sbi_system_reset_device ae350_smu_poweroff_dev = {
++	.name			= "ae350-smu-poweroff",
++	.system_reset_check	= ae350_smu_poweroff_check,
++	.system_reset		= ae350_smu_poweroff,
++};
++
++void gowin_ae350_poweroff_init(void)
++{
++	u32 id = readl((volatile void *)(AE350_SMU_BASE + AE350_SMU_SYSTEMVER));
++
++	if ((id >> 8) != AE350_SMU_ID) {
++		sbi_printf("AE350 SMU: unexpected SYSTEMVER 0x%08x, poweroff disabled\n",
++			   id);
++		return;
++	}
++
++	sbi_system_reset_add_device(&ae350_smu_poweroff_dev);
++}
+diff --git a/platform/generic/objects.mk b/platform/generic/objects.mk
+index c62f019..8f0a683 100644
+--- a/platform/generic/objects.mk
++++ b/platform/generic/objects.mk
+@@ -21,6 +21,7 @@ platform-runcmd = qemu-system-riscv$(PLATFORM_RISCV_XLEN) -M virt -m 256M \
+ platform-objs-y += platform.o
+ platform-objs-y += platform_override_modules.carray.o
+ platform-objs-$(CONFIG_PLATFORM_GOWIN_AE350) += gowin/ae350_srst.o
++platform-objs-$(CONFIG_PLATFORM_GOWIN_AE350) += gowin/ae350_poweroff.o gowin/ae350_platform.o
+ 
+ # Blobs to build
+ FW_DYNAMIC=y
+diff --git a/platform/generic/platform.c b/platform/generic/platform.c
+index 200ea32..63aee5e 100644
+--- a/platform/generic/platform.c
++++ b/platform/generic/platform.c
+@@ -19,6 +19,8 @@
+ #include <sbi/sbi_tlb.h>
+ #ifdef CONFIG_PLATFORM_GOWIN_AE350
+ void gowin_ae350_srst_init(void);
++void gowin_ae350_pmu_early_init(void);
++void gowin_ae350_platform_init(void);
+ #endif
+ #ifdef FW_XIP_SPLIT
+ #include <sbi/sbi_domain.h>
+@@ -191,6 +193,10 @@ unsigned long fw_platform_init(unsigned long arg0, unsigned long arg1,
+ 
+ 	fdt_driver_init_by_offset(fdt, root_offset, platform_override_modules);
+ 
++#ifdef CONFIG_PLATFORM_GOWIN_AE350
++	gowin_ae350_pmu_early_init();
++#endif
++
+ 	model = fdt_getprop(fdt, root_offset, "model", &len);
+ 	if (model)
+ 		sbi_strncpy(platform.name, model, sizeof(platform.name) - 1);
+@@ -270,6 +276,7 @@ int generic_early_init(bool cold_boot)
+ 		fdt_driver_init_all(fdt, fdt_early_drivers);
+ #ifdef CONFIG_PLATFORM_GOWIN_AE350
+ 		gowin_ae350_srst_init();
++		gowin_ae350_platform_init();
+ #endif
+ 	}
+ 
